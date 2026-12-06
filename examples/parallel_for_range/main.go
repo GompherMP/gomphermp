@@ -1,5 +1,6 @@
-// Demonstrates GompherMP's support for the full OpenMP canonical loop form, not
-// just `for i := 0; i < N; i++`.
+// Demonstrates a real `for i, v := range ...` loop inside a parallel
+// worksharing construct. Both the index and the value are bound per iteration,
+// just like the sequential Go loop.
 package main
 
 import "fmt"
@@ -7,12 +8,17 @@ import "fmt"
 func main() {
 	const N = 100
 
-	sum := 0
-	//gompher parallel for reduction(+:sum)
-	for i := 1; i <= N; i++ {
-		sum += i
+	values := make([]int, N)
+	for i := range values {
+		values[i] = i + 1
 	}
 
-	// 1 + 2 + ... + 100 = 5050.
-	fmt.Println("sum of 1..100 =", sum)
+	weighted := 0
+	//gompher parallel for reduction(+:weighted)
+	for i, v := range values {
+		weighted += i * v
+	}
+
+	// sum(i*(i+1)) for i in [0,100) = 333300.
+	fmt.Println("weighted sum over range =", weighted)
 }

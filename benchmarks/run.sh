@@ -1,6 +1,8 @@
 #!/bin/bash
-set -e
-GOMPHER=${1:-../gompher}
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+GOMPHER=${1:-"$ROOT/gompher"}
 CSV_OUT=${2:-benchmark_results.csv}
 NPROC=$(nproc)
 BENCHMARKS="matmul prefixsum mergesort heavyreduce sections quicksort pipeline nqueens montecarlo reduce"
@@ -14,7 +16,7 @@ echo "" >&2
 
 for bench in $BENCHMARKS; do
     echo "  Compiling $bench..." >&2
-    $GOMPHER build -o /tmp/bench_$bench benchmarks/$bench/main.go
+    "$GOMPHER" build -o "/tmp/bench_$bench" "$ROOT/benchmarks/$bench/main.go"
 done
 
 echo "benchmark,procs,variant,run,time_ns" > "$CSV_OUT"

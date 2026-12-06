@@ -83,28 +83,36 @@ func quickSortManual(data []int) {
 }
 
 func quickSortGompher(data []int) {
-	if len(data) <= GrainSize {
-		sort.Ints(data)
-		return
-	}
-	p := partition(data)
-	left, right := data[:p], data[p+1:]
-	//gompher task firstprivate(left)
+	var sortRange func(part []int)
+
+	// One taskgroup owns the whole recursion. Tasks spawned by a running task
+	// join the same group, and the group waits for the full subtree, so no
+	// per-level taskgroup or taskwait is needed here.
+	//gompher taskgroup
 	{
-		quickSortGompher(left)
+		sortRange = func(part []int) {
+			if len(part) <= GrainSize {
+				sort.Ints(part)
+				return
+			}
+			p := partition(part)
+			left, right := part[:p], part[p+1:]
+
+			//gompher task if(len(left) > GrainSize)
+			{
+				sortRange(left)
+			}
+			//gompher task if(len(right) > GrainSize)
+			{
+				sortRange(right)
+			}
+		}
+		sortRange(data)
 	}
-	//gompher task firstprivate(right)
-	{
-		quickSortGompher(right)
-	}
-	//gompher taskwait
 }
 
 func quickSortGompherEntry(data []int) {
-	//gompher taskgroup
-	{
-		quickSortGompher(data)
-	}
+	quickSortGompher(data)
 }
 
 func durMean(ts []time.Duration) time.Duration {

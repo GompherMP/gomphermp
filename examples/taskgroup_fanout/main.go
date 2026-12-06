@@ -1,31 +1,39 @@
+// Demonstrates nested task groups: a task can create more tasks, and the
+// enclosing taskgroup waits for the whole descendant tree.
 package main
 
 import "fmt"
 
-func doWork(id int) {
-	fmt.Printf("work %d done\n", id)
-}
-
 func main() {
+	done := make([]bool, 3)
+
 	//gompher taskgroup
 	{
 		//gompher task
 		{
 			//gompher task
 			{
-				doWork(1)
+				done[0] = true
 			}
 			//gompher task
 			{
-				doWork(2)
+				done[1] = true
 			}
 		}
 
 		//gompher task
 		{
-			doWork(3)
+			done[2] = true
 		}
 	}
 
+	completed := 0
+	for _, v := range done {
+		if v {
+			completed++
+		}
+	}
+
+	fmt.Println("nested tasks completed:", completed)
 	fmt.Println("all work complete, including nested tasks")
 }

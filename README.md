@@ -1,112 +1,212 @@
 # GompherMP
 
-An implementation of parallelism in the Go programming language using OpenMP-like clauses.
+GompherMP is a source-to-source compiler that brings OpenMP-style structured
+parallelism to Go. You annotate ordinary Go with `//gompher` comment directives;
+the compiler rewrites the program into plain Go that calls the GompherMP runtime,
+so it still builds and runs with the standard Go toolchain.
 
-## About This Project
-GompherMP is a source-to-source compiler for Go. You annotate ordinary Go code with `//gompher` comment directives, and the tool rewrites the program into plain Go that calls the GompherMP runtime, so it compiles and runs with the standard Go toolchain. The goal is explicit, structured concurrent execution on top of Go's native goroutines and synchronization primitives.
+The runtime and compiler are designed around explicit execution context rather
+than goroutine-local state: generated code passes `*runtime.Thread` and
+`*runtime.TaskScope` handles directly, and the compiler resolves names and types
+with `go/types`.
 
-## Repository Structure
-* `/cmd/gompher`: the command-line tool.
-* `/internal/parser`: extracts the `//gompher` directives and clauses from the source.
-* `/internal/transformer`: rewrites the AST, injecting the runtime calls.
-* `/internal/printer`: serializes the transformed AST back to Go source.
-* `/pkg/runtime`: the concurrency runtime the generated code calls.
-* `/examples`: runnable example programs, one per construct.
-* `/docs/specs`: technical specification of the directives, formal syntax, and runtime behavior.
-* `/docs/reports`: test-coverage reports per module.
+## Repository layout
+
+| Path | Purpose |
+|---|---|
+| `cmd/gompher` | Command-line interface (build, run, test, transpile). |
+| `internal/parser` | Extracts directives and clauses, validates placement. |
+| `internal/transformer` | Type-checks and rewrites annotated Go into runtime calls. |
+| `internal/printer` | Emits gofmt-canonical Go while preserving comments and build tags. |
+| `pkg/runtime` | Parallel regions, worksharing, tasks, dependencies, atomics. |
+| `examples` | Runnable programs, including realistic end-to-end patterns. |
+| `benchmarks` | Sequential / hand-written / GompherMP benchmark comparisons. |
+| `docs/specs` | Formal directive and CLI specifications. |
+
+## Requirements
+
+- Go **1.22.2** or newer.
+- No third-party dependencies.
 
 ## Installation
 
-**Prerequisites:** Go 1.22.2 or newer.
-
-Build the `gompher` binary from the repository root:
-
 ```bash
-make build      # produces ./gompher
+make build                 # produces ./gompher
+# or
+go build -o gompher ./cmd/gompher
 ```
 
-Or with the Go toolchain directly:
+Put `gompher` on `PATH` if you want to invoke it from anywhere.
 
-```bash
-go build -o gompher ./cmd/gompher/main.go
-```
+## Command line
 
-Optionally place the binary on your `PATH` (for example, `mv gompher /usr/local/bin/`) so you can call `gompher` from anywhere.
+The CLI transpiles a package in place through Go's `-overlay` mechanism: the
+original source tree is never modified, sibling files stay in the same package,
+and ordinary Go flags such as `-race`, `-tags`, `-o` and `-run` keep working.
 
-## Usage
-
-Annotate a Go file with `//gompher` directives, then transpile and compile it in one step:
-
-```bash
-gompher build path/to/program.go
-```
-
-This parses the directives, rewrites the program, and runs `go build` on the result, producing an executable named after the source file (here, `./program`).
-
-### Options
-
-| Flag | Description |
+| Command | Purpose |
 |---|---|
-| `-o`, `--output <path>` | Output binary path (defaults to `./<file>`). |
-| `-v`, `--verbose` | Print the pipeline phases and the directives detected. |
-| `-k`, `--keep-temp` | Keep the generated intermediate `.go` file (useful for inspecting the output). |
-| `-h`, `--help` | Show usage and the available flags. |
-| `--version` | Print the tool version. |
+| `gompher build [go flags] <target>` | Transpile and compile a package or file. |
+| `gompher run [go flags] <target>` | Transpile and run immediately. |
+| `gompher test [go flags] <target>` | Transpile package files and run `go test`. |
+| `gompher transpile <target>` | Emit the rewritten Go source without compiling. |
 
-### Example
-
-Input (`hello.go`):
-
-```go
-package main
-
-import "fmt"
-
-func main() {
-	//gompher parallel
-	{
-		fmt.Println("hello from the parallel team")
-	}
-	fmt.Println("all goroutines done")
-}
-```
-
-Transpile, compile, and run:
+Typical usage:
 
 ```bash
-gompher build hello.go
-./hello
+./gompher run ./examples/parallel_stencil
+./gompher run -race ./examples/parallel_quicksort
+./gompher build -o ./bin/tool ./cmd/mytool
+./gompher test -race ./...
+./gompher transpile ./examples/multi_file_pkg
 ```
 
-To inspect the generated Go source, add `-k` and open the `gompher_*.go` file left next to the input.
-
-## Writing GompherMP directives
-
-A directive is a `//gompher` comment placed immediately above the statement it applies to. The supported directives are:
-
-* Structured parallelism: `parallel`, `for`, `parallel for`, `sections` / `section`, `parallel sections`, `single`, `master`.
-* Synchronization: `critical [name]`, `barrier`, `atomic`.
-* Tasking: `task`, `taskwait`, `taskgroup`, `taskloop`.
-
-Data-sharing clauses (`private`, `firstprivate`, `shared`, `lastprivate`, `reduction`), the `schedule` clause for loops, `depend` for tasks, and `grainsize` for `taskloop` are written after the directive, for example:
+A directive is a `//gompher` comment immediately above the statement it
+annotates:
 
 ```go
-//gompher parallel for reduction(+:sum) schedule(dynamic, 4)
-for i := 0; i < n; i++ {
-	sum += work(i)
+sum := 0
+//gompher parallel for reduction(+:sum) schedule(guided, 64)
+for i, v := range values {
+	sum += i * v
 }
+fmt.Println(sum)
 ```
 
-The `/examples` directory contains a runnable program for each construct, and `/docs/specs` documents the full syntax and semantics.
+A directive attaches to the statement that follows it, and only one directive
+may annotate a given statement. Worksharing directives (`for`, `sections`,
+`single`, `master`, `barrier`) must sit inside a `parallel` region, and every
+`section` must be a direct child of a `sections` block.
+
+## Directives
+
+| Directive | Target | Notes |
+|---|---|---|
+| `parallel` | block | Creates a team; supports `num_threads`, `if`, and data-sharing/reduction clauses. |
+| `for` | canonical `for` or `for ... range` | Distributes work over an existing team; `schedule`, `nowait` apply. |
+| `parallel for` | canonical `for` or `for ... range` | Combined region + worksharing loop; also accepts `num_threads` and `if`. |
+| `sections` / `section` | block(s) inside a region | Each `section` block runs exactly once. |
+| `parallel sections` | block(s) | Combined region + sections. |
+| `single` | block | One team member executes the block; implicit barrier unless `nowait`. |
+| `master` | block | Thread 0 executes the block; no implicit barrier. |
+| `critical` / `critical(name)` | block | Mutual exclusion; distinct names do not contend. |
+| `barrier` | point directive | Team rendezvous. |
+| `atomic [read\|write\|update]` | assignment / `++` / `--` | Typed helpers for `int`, `int32`, `int64`, `uint`, `uint32`, `uint64`, `uintptr`, `float32`, `float64`. |
+| `task` | block | Asynchronous task; supports `depend`, `if`, and data-sharing clauses. |
+| `taskwait` | point directive | Wait for direct child tasks. |
+| `taskgroup` | block | Wait for the entire descendant task subtree. |
+| `taskloop` | canonical `for` or `for ... range` | Split iterations into task grains; supports `grainsize` and `nogroup`. |
+
+### Clauses
+
+| Clause | Meaning |
+|---|---|
+| `private(x, y)` | Fresh per-thread/per-task copy, zero-valued. |
+| `firstprivate(x)` | Per-thread/per-task copy initialized from the outer value. |
+| `lastprivate(x)` | Private copy; the sequentially last iteration's value is written back. |
+| `shared(x, y)` | One value shared by the team or task group. |
+| `reduction(op: x, y)` | Private accumulators folded back with `+`, `-`, `*`, `&`, `\|`, `^`, `&&`, `\|\|`, `max`, or `min`. |
+| `schedule(static\|dynamic\|guided [, chunk])` | Iteration distribution policy for loop constructs. |
+| `num_threads(n)` | Team size for a parallel region. |
+| `if(cond)` | Serialize the construct when `cond` is false. |
+| `nowait` | Suppress the implicit barrier of a worksharing construct. |
+| `nogroup` | Create a taskloop without an implicit enclosing taskgroup. |
+| `depend(in\|out\|inout: expr, ...)` | Data-flow ordering between sibling tasks; expressions may be variables, fields, pointers, or indexed elements. |
+| `grainsize(n)` | Minimum task-loop grain size. |
+
+Loop directives accept the canonical form
+
+```go
+for v := lb; v relop bound; v++   // or v--, v += step, v -= step
+```
+
+with `relop` one of `<`, `<=`, `>`, `>=`, and any supported `for ... range`
+sequence (integer values, strings, slices, arrays, and pointers to arrays).
+Ranges over maps and channels are rejected because they are not deterministic.
+
+## Runtime and compiler guarantees
+
+- **Explicit context, zero goroutine-local storage.** Generated code passes
+  `*Thread` and `*TaskScope` handles directly. The runtime never calls
+  `runtime.Stack`, never parses goroutine IDs, and keeps no global team/task
+  maps. A nil `*Thread` or `*TaskScope` degrades safely to sequential behavior.
+- **Deadlock-free elastic pool.** Thread 0 runs on the calling goroutine; extra
+  workers come from an idle stack or are spawned on demand. Concurrent regions
+  never wait for workers owned by another region.
+- **Work-helping task scheduler.** A goroutine that would block in `taskwait`,
+  `taskgroup` or a barrier executes ready tasks itself. Recursive divide-and-
+  conquer tasks and millions of task-loop grains run with a bounded number of
+  goroutines.
+- **Sibling-scoped, event-driven dependencies.** Each task scope owns its own
+  dependency table. Readiness is tracked with pending counters and successor
+  lists, not one blocked goroutine per edge. Finished readers/writers are pruned
+  eagerly, including on panic paths.
+- **Single-pass lexical type resolution.** `TransformPackage` type-checks all
+  files of a package together with `go/types`, so directives can use structs,
+  named types, and variables declared in sibling files.
+- **Panic propagation without barrier deadlocks.** A panicking worker poisons the
+  barrier, wakes every waiter, stops new waits, and the first panic is re-raised
+  on the calling goroutine after the team has drained.
+- **Comment and build-tag preservation.** The printer removes only `//gompher`
+  lines; package docs, ordinary comments, `//go:build`, `//go:embed`,
+  `//go:generate` and cgo preambles are preserved.
+- **Hygienic imports.** Generated code uses reserved `__gompher_*` aliases, so a
+  user `import "runtime"` or `import "sync"` never collides with the runtime.
+
+## Examples
+
+The `examples` tree is intended to be run, not just read:
+
+```bash
+for d in examples/*/; do
+  ./gompher run -race "./$d"
+done
+```
+
+Highlights:
+
+- `parallel_stencil` — long-lived Jacobi heat-diffusion region with a static
+  worksharing loop, maximum reduction, `single`, barriers, convergence checking,
+  symmetry and heat-conservation verification.
+- `task_dag_pipeline` — three-stage blocked pipeline whose stages are wired by
+  `depend(out/in/inout: ...)` and compared exactly with a sequential reference.
+- `parallel_quicksort` — recursive divide-and-conquer quicksort using
+  `taskgroup`, conditional `task if(...)`, and `taskwait`, checked against
+  `slices.Sort` and the exact element multiset.
+- `multi_file_pkg` — a two-file `package main` where `stats.go` defines `Sample`
+  and `Summary`; `main.go` performs a guided `for ... range` reduction over them
+  while importing the standard library's `runtime` package.
+- `parallel_for_range` — a genuine `for i, v := range` worksharing loop.
+- `parallel_barrier`, `parallel_sections`, `parallel_sections_reduction`,
+  `parallel_atomic`, `parallel_private`, `parallel_phases`,
+  `parallel_schedule`, `parallel_lastprivate`, `parallel_reduction`.
+- `task_hello`, `task_firstprivate`, `task_private`, `task_shared`,
+  `task_pipeline`, `taskgroup_fanout`, `taskloop_sum`.
+
+## Benchmarks
+
+Each benchmark contains a sequential reference, a hand-written goroutine
+version, and a GompherMP version, and reports `correct=true/true` when the
+parallel results match the reference.
+
+```bash
+make build
+./benchmarks/run.sh ./gompher benchmark_results.csv
+```
+
+The suite covers `matmul`, `prefixsum`, `mergesort`, `heavyreduce`, `sections`,
+`quicksort`, `pipeline`, `nqueens`, `montecarlo`, and `reduce`.
 
 ## Development
 
 ```bash
-make deps       # first-time setup
-make build      # build ./gompher
-make test       # run the full test suite
+make deps                  # download dependencies
+make build                 # build ./gompher
+go test -race ./...        # parser, transformer, printer, runtime
+go vet ./...
 ```
 
 ## Authors
-* Jorge David Alejandro Contreras
-* Patricia Natividad Cántaro Márquez
+
+- Jorge David Alejandro Contreras
+- Patricia Natividad Cántaro Márquez

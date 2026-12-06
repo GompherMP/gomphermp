@@ -1,5 +1,5 @@
 *.pdf
-gompher
+/gompher
 */**/gompher_*.go
 .direnv/
 .envrc
