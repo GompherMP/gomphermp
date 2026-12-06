@@ -22,6 +22,9 @@ jobs:
       - name: Race test suite (including E2E & examples)
         run: go test -race -count=1 -timeout=240s ./...
 
+      - name: Race test suite with gompher_trace tag
+        run: go test -race -tags gompher_trace -count=1 -timeout=120s ./pkg/runtime/...
+
       - name: Verify 32-bit compilation (GOARCH=386)
         env:
           GOOS: linux
@@ -33,5 +36,8 @@ jobs:
       - name: Fuzz parser smoke check
         run: go test -fuzz=FuzzParse -fuzztime=5s ./internal/parser
 
-      - name: Build CLI binary
-        run: go build -o gompher ./cmd/gompher && ./gompher --version
+      - name: Build CLI and run static check on examples & benchmarks
+        run: |
+          go build -o gompher ./cmd/gompher
+          ./gompher --version
+          ./gompher check --strict ./examples/... ./benchmarks/...

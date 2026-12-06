@@ -146,6 +146,7 @@ func (tm *Team) runWorker(t *Thread, body func(*Thread), wg *sync.WaitGroup) {
 // Parallel drains every task spawned in the team's root TaskScope before it
 // returns, and re-panics the first panic captured by any worker.
 func Parallel(numThreads int, body func(*Thread)) {
+	defer startTraceRegion("gompher:parallel").end()
 	if numThreads <= 0 {
 		numThreads = PoolSize()
 	}
@@ -277,6 +278,7 @@ func (t *Thread) poisonPanic() {
 // If another thread panics, the barrier is poisoned and returns immediately so
 // no peer can be left waiting forever.
 func (t *Thread) Barrier() {
+	defer startTraceRegion("gompher:barrier").end()
 	if t == nil || t.team == nil {
 		return
 	}
@@ -303,6 +305,7 @@ const (
 // individual iterations. It ends with an implicit barrier unless nowait is
 // true. A nil Thread runs the whole space sequentially.
 func (t *Thread) For(iterations int, sched Schedule, chunkSize int, nowait bool, body func(start, end int)) {
+	defer startTraceRegion("gompher:for").end()
 	if t == nil || t.team == nil {
 		if iterations > 0 {
 			body(0, iterations)
@@ -450,6 +453,7 @@ func (ws *workState) forEachGuided(iterations, minChunk, n int, body func(start,
 // exactly once across the team. It ends with an implicit barrier unless nowait.
 // A nil Thread runs the blocks sequentially.
 func (t *Thread) Sections(nowait bool, sections ...func()) {
+	defer startTraceRegion("gompher:sections").end()
 	if t == nil || t.team == nil {
 		for _, s := range sections {
 			s()
@@ -475,6 +479,7 @@ func (t *Thread) Sections(nowait bool, sections ...func()) {
 // Single runs body on exactly one team member and ends with an implicit
 // barrier unless nowait. Election is a CAS on this construct's private flag.
 func (t *Thread) Single(nowait bool, body func()) {
+	defer startTraceRegion("gompher:single").end()
 	if t == nil || t.team == nil {
 		body()
 		return

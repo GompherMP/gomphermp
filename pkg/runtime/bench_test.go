@@ -65,6 +65,31 @@ func BenchmarkTask(b *testing.B) {
 	}
 }
 
+// BenchmarkTaskRecursive measures recursive divide-and-conquer fanout, the
+// workload work-stealing is designed for: every task spawns two children and
+// waits for its subtree, so the owner's LIFO end gives cache locality while
+// idle workers steal the older sibling subtrees.
+func BenchmarkTaskRecursive(b *testing.B) {
+	var leaves atomic.Int64
+	var rec func(ts *TaskScope, depth int)
+	rec = func(ts *TaskScope, depth int) {
+		if depth == 0 {
+			leaves.Add(1)
+			return
+		}
+		ts.Taskgroup(func(g *TaskScope) {
+			g.Task(func(c *TaskScope) { rec(c, depth-1) })
+			g.Task(func(c *TaskScope) { rec(c, depth-1) })
+		})
+	}
+
+	b.ReportAllocs()
+	for i := 0; i < b.N; i++ {
+		leaves.Store(0)
+		Taskgroup(func(ts *TaskScope) { rec(ts, 10) })
+	}
+}
+
 func BenchmarkTaskWithDepend(b *testing.B) {
 	var value int
 	b.ReportAllocs()

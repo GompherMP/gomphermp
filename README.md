@@ -14,8 +14,9 @@ with `go/types`.
 
 | Path | Purpose |
 |---|---|
-| `cmd/gompher` | Command-line interface (build, run, test, transpile). |
+| `cmd/gompher` | Command-line interface (`build`, `run`, `test`, `check`, `transpile`). |
 | `internal/parser` | Extracts directives and clauses, validates placement. |
+| `internal/analyzer` | Static checker for validation errors and unsynchronized shared writes. |
 | `internal/transformer` | Type-checks and rewrites annotated Go into runtime calls. |
 | `internal/printer` | Emits gofmt-canonical Go while preserving comments and build tags. |
 | `pkg/runtime` | Parallel regions, worksharing, tasks, dependencies, atomics. |
@@ -49,6 +50,7 @@ and ordinary Go flags such as `-race`, `-tags`, `-o` and `-run` keep working.
 | `gompher build [go flags] <target>` | Transpile and compile a package or file. |
 | `gompher run [go flags] <target>` | Transpile and run immediately. |
 | `gompher test [go flags] <target>` | Transpile package files and run `go test`. |
+| `gompher check [--strict] [--json] <target>` | Statically check directives and flag unsynchronized shared writes. |
 | `gompher transpile <target>` | Emit the rewritten Go source without compiling. |
 
 Typical usage:
@@ -57,9 +59,13 @@ Typical usage:
 ./gompher run ./examples/parallel_stencil
 ./gompher run -race ./examples/parallel_quicksort
 ./gompher build -o ./bin/tool ./cmd/mytool
+./gompher build -tags gompher_trace ./examples/parallel_stencil
 ./gompher test -race ./...
+./gompher check --strict ./examples/... ./benchmarks/...
 ./gompher transpile ./examples/multi_file_pkg
 ```
+
+Default team size respects `GOMPHER_NUM_THREADS`, falling back to `OMP_NUM_THREADS` and `runtime.GOMAXPROCS(0)`.
 
 A directive is a `//gompher` comment immediately above the statement it
 annotates:
@@ -133,10 +139,19 @@ Ranges over maps and channels are rejected because they are not deterministic.
 - **Deadlock-free elastic pool.** Thread 0 runs on the calling goroutine; extra
   workers come from an idle stack or are spawned on demand. Concurrent regions
   never wait for workers owned by another region.
-- **Work-helping task scheduler.** A goroutine that would block in `taskwait`,
-  `taskgroup` or a barrier executes ready tasks itself. Recursive divide-and-
-  conquer tasks and millions of task-loop grains run with a bounded number of
-  goroutines.
+- **Chase-Lev work-stealing + work-helping task scheduler.** Each task worker owns
+  a lock-free Chase-Lev deque (LIFO local push/pop, FIFO random stealing) backed
+  by a global injection queue. A goroutine waiting in `taskwait`, `taskgroup` or
+  a barrier actively helps execute ready tasks, so deep divide-and-conquer trees
+  and large taskloops run with bounded goroutines and zero deadlocks.
+- **Static data-race linting (`gompher check`).** Uses `go/types` to flag
+  unsynchronized writes to outer-scope shared variables (`GOMPHER101`) and
+  validation errors (`GOMPHER001`) before compiling, while recognizing safe
+  induction-indexed writes, `reduction`, `private`, `critical`, `atomic`,
+  `single`, `master`, disjoint `sections`, and `depend(out|inout)`.
+- **Optional `runtime/trace` instrumentation (`-tags gompher_trace`).** Emits
+  `gompher:*` trace regions for `go tool trace` with zero overhead when the tag
+  is omitted.
 - **Sibling-scoped, event-driven dependencies.** Each task scope owns its own
   dependency table. Readiness is tracked with pending counters and successor
   lists, not one blocked goroutine per edge. Finished readers/writers are pruned

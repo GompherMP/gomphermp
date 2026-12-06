@@ -423,3 +423,86 @@ func (l *logger) printf(format string, args ...any) {
 	msg := fmt.Sprintf(format, args...)
 	fmt.Fprint(l.w, l.prefix, ": ", msg)
 }
+
+// remapWriter rewrites temporary overlay paths to the original source paths
+// before forwarding compiler output to the real stderr.
+type remapWriter struct {
+	w       io.Writer
+	replace []pathReplacement
+	buf     []byte
+}
+
+// pathReplacement is one generated -> original path mapping.
+type pathReplacement struct {
+	generated string
+	original  string
+}
+
+// newRemapWriter builds a writer that replaces each generated overlay path in
+// the stream with its original source path. The go command may print either the
+// absolute generated path or one relative to the directory it ran in, so both
+// spellings are registered. Longer generated paths are matched first so a
+// generated file that is a prefix of another cannot shadow it.
+func newRemapWriter(w io.Writer, entries []overlayEntry, cmdDir string) *remapWriter {
+	replacements := make([]pathReplacement, 0, 2*len(entries))
+	seen := make(map[string]bool)
+	add := func(generated, original string) {
+		if generated == "" || original == "" || generated == original || seen[generated] {
+			return
+		}
+		seen[generated] = true
+		replacements = append(replacements, pathReplacement{generated: generated, original: original})
+	}
+
+	for _, e := range entries {
+		add(e.Generated, e.Original)
+		if cmdDir != "" && filepath.IsAbs(e.Generated) {
+			if rel, err := filepath.Rel(cmdDir, e.Generated); err == nil && rel != "." {
+				add(rel, e.Original)
+			}
+		}
+	}
+	sort.Slice(replacements, func(i, j int) bool {
+		return len(replacements[i].generated) > len(replacements[j].generated)
+	})
+	return &remapWriter{w: w, replace: replacements}
+}
+
+// Write buffers a partial final line so a path split across two Write calls is
+// still remapped, then forwards every complete line.
+func (r *remapWriter) Write(p []byte) (int, error) {
+	r.buf = append(r.buf, p...)
+	for {
+		idx := bytes.IndexByte(r.buf, '\n')
+		if idx < 0 {
+			break
+		}
+		line := r.buf[:idx+1]
+		if err := r.writeLine(line); err != nil {
+			return 0, err
+		}
+		r.buf = r.buf[idx+1:]
+	}
+	return len(p), nil
+}
+
+// Flush forwards any buffered trailing partial line.
+func (r *remapWriter) Flush() error {
+	if len(r.buf) == 0 {
+		return nil
+	}
+	line := r.buf
+	r.buf = nil
+	return r.writeLine(line)
+}
+
+func (r *remapWriter) writeLine(line []byte) error {
+	out := line
+	for _, rep := range r.replace {
+		out = bytes.ReplaceAll(out, []byte(rep.generated), []byte(rep.original))
+	}
+	if _, err := r.w.Write(out); err != nil {
+		return err
+	}
+	return nil
+}

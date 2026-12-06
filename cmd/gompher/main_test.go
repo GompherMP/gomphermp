@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"encoding/json"
 	"fmt"
 	"os"
 	"os/exec"
@@ -837,6 +838,179 @@ func main() {
 	mustRun(t, prog.dir, "build", "-o", bin, "main.go", "a.go")
 	if got := runBinary(t, bin); got != "from a 10" {
 		t.Fatalf("output = %q", got)
+	}
+	assertTreeUnchanged(t, prog.dir, before)
+}
+
+// checkClean is a directive-bearing program with no analysis findings.
+func checkClean() string {
+	return `package main
+
+func main() {
+	total := 0
+	//gompher parallel for reduction(+:total)
+	for i := 0; i < 4; i++ {
+		total += i
+	}
+	_ = total
+}
+`
+}
+
+// checkSharedWrite is a directive-bearing program with a real unsynchronized
+// shared write: sum accumulates without a reduction.
+func checkSharedWrite() string {
+	return `package main
+
+func main() {
+	sum := 0
+	//gompher parallel for
+	for i := 0; i < 4; i++ {
+		sum += i
+	}
+	_ = sum
+}
+`
+}
+
+func TestCheckCleanCode(t *testing.T) {
+	prog := newProgram(t, map[string]string{"main.go": checkClean()})
+	before := snapshot(t, prog.dir)
+
+	r := mustRun(t, prog.dir, "check", "main.go")
+	if strings.TrimSpace(r.stderr) != "" {
+		t.Fatalf("check on clean code wrote to stderr:\n%s", r.stderr)
+	}
+	if strings.TrimSpace(r.stdout) != "" {
+		t.Fatalf("check on clean code wrote to stdout:\n%s", r.stdout)
+	}
+	assertTreeUnchanged(t, prog.dir, before)
+}
+
+func TestCheckSharedWriteWarning(t *testing.T) {
+	prog := newProgram(t, map[string]string{"main.go": checkSharedWrite()})
+	before := snapshot(t, prog.dir)
+
+	// Warnings alone do not fail by default.
+	r := runIn(t, prog.dir, "", "check", "main.go")
+	if r.code != 0 {
+		t.Fatalf("check without --strict exited %d, want 0\nstderr:\n%s", r.code, r.stderr)
+	}
+	if !strings.Contains(r.stderr, "GOMPHER101") {
+		t.Fatalf("check did not report GOMPHER101:\n%s", r.stderr)
+	}
+	if !strings.Contains(r.stderr, "main.go:") {
+		t.Fatalf("diagnostic does not reference the source file:\n%s", r.stderr)
+	}
+
+	// --strict turns warnings into a failure.
+	r = runIn(t, prog.dir, "", "check", "--strict", "main.go")
+	if r.code != 1 {
+		t.Fatalf("check --strict exited %d, want 1\nstderr:\n%s", r.code, r.stderr)
+	}
+	if !strings.Contains(r.stderr, "GOMPHER101") {
+		t.Fatalf("check --strict did not report GOMPHER101:\n%s", r.stderr)
+	}
+	assertTreeUnchanged(t, prog.dir, before)
+}
+
+func TestCheckJSONOutput(t *testing.T) {
+	prog := newProgram(t, map[string]string{"main.go": checkSharedWrite()})
+
+	r := runIn(t, prog.dir, "", "check", "--json", "main.go")
+	if r.code != 0 {
+		t.Fatalf("check --json exited %d, want 0\nstderr:\n%s", r.code, r.stderr)
+	}
+
+	var diags []struct {
+		File     string `json:"file"`
+		Line     int    `json:"line"`
+		Column   int    `json:"column"`
+		Severity string `json:"severity"`
+		Code     string `json:"code"`
+		Message  string `json:"message"`
+		Hint     string `json:"hint"`
+	}
+	if err := json.Unmarshal([]byte(r.stdout), &diags); err != nil {
+		t.Fatalf("check --json output is not valid JSON: %v\n%s", err, r.stdout)
+	}
+	if len(diags) == 0 {
+		t.Fatalf("check --json reported no diagnostics:\n%s", r.stdout)
+	}
+	if diags[0].Code != "GOMPHER101" || diags[0].Severity != "warning" {
+		t.Fatalf("unexpected first diagnostic: %+v", diags[0])
+	}
+	if diags[0].Line == 0 || diags[0].Column == 0 {
+		t.Fatalf("diagnostic misses a source position: %+v", diags[0])
+	}
+}
+
+func TestCheckJSONCleanIsArray(t *testing.T) {
+	prog := newProgram(t, map[string]string{"main.go": checkClean()})
+
+	r := mustRun(t, prog.dir, "check", "--json", "main.go")
+	var diags []json.RawMessage
+	if err := json.Unmarshal([]byte(r.stdout), &diags); err != nil {
+		t.Fatalf("clean --json output is not a JSON array: %v\n%s", err, r.stdout)
+	}
+	if len(diags) != 0 {
+		t.Fatalf("clean code produced %d diagnostics:\n%s", len(diags), r.stdout)
+	}
+}
+
+func TestCheckValidationError(t *testing.T) {
+	prog := newProgram(t, map[string]string{
+		"main.go": `package main
+
+func main() {
+	//gompher for
+	for i := 0; i < 4; i++ {
+		_ = i
+	}
+}
+`,
+	})
+	before := snapshot(t, prog.dir)
+
+	r := runIn(t, prog.dir, "", "check", "main.go")
+	if r.code != 1 {
+		t.Fatalf("check with a validation error exited %d, want 1\nstderr:\n%s", r.code, r.stderr)
+	}
+	if !strings.Contains(r.stderr, "GOMPHER001") {
+		t.Fatalf("check did not report GOMPHER001:\n%s", r.stderr)
+	}
+	assertTreeUnchanged(t, prog.dir, before)
+}
+
+func TestBuildStderrRemapsOverlayPaths(t *testing.T) {
+	// The directive makes the file go through the overlay; the type error makes
+	// go build print a diagnostic. The temp overlay path must be rewritten to
+	// the original source file.
+	prog := newProgram(t, map[string]string{
+		"main.go": `package main
+
+func main() {
+	total := 0
+	//gompher parallel for reduction(+:total)
+	for i := 0; i < 4; i++ {
+		total += i
+	}
+	var wrong string = total
+	_ = wrong
+}
+`,
+	})
+	before := snapshot(t, prog.dir)
+
+	r := runIn(t, prog.dir, "", "build", "main.go")
+	if r.code == 0 {
+		t.Fatalf("build with a type error unexpectedly succeeded")
+	}
+	if strings.Contains(r.stderr, "gompher-overlay-") {
+		t.Fatalf("stderr still contains a temp overlay path:\n%s", r.stderr)
+	}
+	if !strings.Contains(r.stderr, "main.go:") {
+		t.Fatalf("stderr does not reference the original source:\n%s", r.stderr)
 	}
 	assertTreeUnchanged(t, prog.dir, before)
 }

@@ -49,17 +49,49 @@ current `PoolSize`; otherwise it exits cleanly. `SetPoolSize` updates the target
 atomically, wakes and drains excess idle workers, and is safe to call while
 regions are running.
 
-### Tasks and work-helping
+### Tasks and work-stealing
 
-Ready tasks live in one shared queue served by at most `PoolSize()` task
-workers. A goroutine that would otherwise block - in `Taskwait`, at the end of a
-`Taskgroup`, or entering `Barrier` - first pops and executes ready tasks itself.
-This gives two important properties:
+Every scheduler worker owns a Chase-Lev work-stealing deque
+(`workDeque` in `deque.go`): a power-of-two ring of atomic task slots that grows
+by 2x on demand. A task spawned from a worker-owned scope is pushed onto that
+worker's LIFO end, giving excellent cache locality for recursive
+divide-and-conquer work. Idle workers and helping waiters steal from the FIFO
+end, so the oldest subtrees spread across the pool.
+
+A small global injection queue (`taskScheduler.queue`) carries work from
+external callers, the shared `Team.root` scope, and dependency releases. The
+worker loop runs own-deque work first, checks the injection queue periodically
+(every 61st pop, mirroring the Go scheduler) and whenever the deque is empty,
+then steals from a pseudorandom offset across other deques before parking.
+
+A goroutine that would otherwise block - in `Taskwait`, at the end of a
+`Taskgroup`, or entering `Barrier` - first runs ready tasks itself, using its
+own worker deque when it has one and otherwise stealing/helping. This gives two
+important properties:
 
 - recursive divide-and-conquer tasks (quicksort, mergesort, n-queens, ...) make
   progress at arbitrary depth without a dedicated goroutine per task;
 - total goroutine count stays bounded even for `Taskloop` with millions of
   grains.
+
+All shared deque slots and indices are `sync/atomic` operations. Producer/owner
+push, owner pop and thief CAS follow the Chase-Lev protocol, so the deque is
+race-free under `go test -race`, and a resize (grow) publishes a new ring with
+`atomic.Pointer` while old buffers remain valid for concurrent thieves.
+
+### Optional runtime/trace
+
+Building with `-tags gompher_trace` instruments the key constructs with Go's
+standard `runtime/trace` regions: `gompher:parallel`, `gompher:barrier`,
+`gompher:for`, `gompher:sections`, `gompher:single`, `gompher:taskgroup`,
+`gompher:taskwait`, `gompher:task` and `gompher:taskloop`. Without the tag the
+helpers are inlineable no-ops, so there is no runtime or allocation overhead.
+
+```bash
+go test -tags gompher_trace ./pkg/runtime/...
+# Build any program with the tag, run it under runtime/trace, then inspect the trace.
+go build -tags gompher_trace ./...
+```
 
 ### Per-construct work state
 
@@ -198,13 +230,17 @@ closing any channel.
 ## Tests and benchmarks
 
 ```bash
-go test -race -count=2 -timeout=60s ./pkg/runtime/...
+go test -race -count=2 -timeout=120s ./pkg/runtime/...
+go test -race -tags gompher_trace -count=1 -timeout=120s ./pkg/runtime/...
 go test -bench=. -benchmem -benchtime=100ms ./pkg/runtime/...
 go vet ./pkg/runtime/...
+go vet -tags gompher_trace ./pkg/runtime/...
 ```
 
 The suite covers concurrent `Parallel` calls, `SetPoolSize` racing regions,
 worker settlement, panic recovery in every construct, all schedules including
 overflow cases, back-to-back `nowait` constructs, named critical-section
 independence, task recursion, bounded task workers, dependency DAGs and pruning,
-and every typed atomic under concurrency.
+work-deque LIFO/FIFO ordering, dynamic growth, a 50,000-item single-owner /
+8-thief exact-once stress test, trace-region emission under
+`-tags gompher_trace`, and every typed atomic under concurrency.

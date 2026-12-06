@@ -13,6 +13,8 @@ type options struct {
 	verbose     bool
 	keepTemp    bool
 	help        bool
+	strict      bool
+	jsonOut     bool
 	goFlags     []string
 	positionals []string
 	passThrough []string
@@ -67,6 +69,22 @@ func parseArgs(sub string, args []string, isTest bool) (*options, error) {
 
 		case a == "-k" || a == "--keep-temp":
 			opt.keepTemp = true
+			continue
+
+		case a == "--strict":
+			if sub != "check" {
+				opt.goFlags = append(opt.goFlags, a)
+				continue
+			}
+			opt.strict = true
+			continue
+
+		case a == "--json":
+			if sub != "check" {
+				opt.goFlags = append(opt.goFlags, a)
+				continue
+			}
+			opt.jsonOut = true
 			continue
 
 		case a == "-o" || a == "--output" || a == "-output":

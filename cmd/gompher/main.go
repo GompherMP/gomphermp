@@ -26,6 +26,7 @@ Usage:
   gompher build     [gompher flags] [go build flags] [packages/files]
   gompher run       [gompher flags] [go run flags] [packages/files] [-- args...]
   gompher test      [gompher flags] [go test flags] [packages]
+  gompher check     [flags] [packages/files]
   gompher transpile [gompher flags] <file-or-dir>
   gompher --version | -v
   gompher --help | -h
@@ -42,6 +43,14 @@ Gompher flags (accepted by every subcommand unless noted):
       --gompher-verbose print pipeline information (all subcommands, including test)
   -k, --keep-temp       keep the temporary overlay directory and print its path
   -h, --help            show this help
+
+check flags:
+      --strict          exit 1 if any warning is found (errors always exit 1)
+      --json            emit diagnostics as a JSON array on stdout
+
+check statically analyzes directives without building. It reports validation
+errors (GOMPHER001), unsynchronized shared writes (GOMPHER101) and suspicious
+constructs (GOMPHER102), and never modifies the source tree.
 
 All other flags are forwarded verbatim to the corresponding go command, in any
 order relative to the positional targets. Examples:
@@ -155,6 +164,8 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		return runGoCommand(sub, rest, stdin, stdout, stderr, false)
 	case "test":
 		return runGoCommand(sub, rest, stdin, stdout, stderr, true)
+	case "check":
+		return runCheck(rest, stdout, stderr)
 	case "transpile":
 		return runTranspile(rest, stdout, stderr)
 	}
@@ -278,14 +289,23 @@ func runGoCommand(sub string, args []string, stdin io.Reader, stdout, stderr io.
 
 	log.printf("running: go %s\n", strings.Join(goArgs, " "))
 
+	// Compiler diagnostics name the generated overlay files. Rewrite those
+	// paths back to the user's real sources so errors always point at the file
+	// they wrote.
+	remap := newRemapWriter(stderr, entries, cmdDir)
+
 	cmd := exec.Command("go", goArgs...)
 	cmd.Dir = cmdDir
 	cmd.Stdin = stdin
 	cmd.Stdout = stdout
-	cmd.Stderr = stderr
+	cmd.Stderr = remap
 	cmd.Env = os.Environ()
 
-	if err := cmd.Run(); err != nil {
+	err = cmd.Run()
+	if ferr := remap.Flush(); ferr != nil {
+		fmt.Fprintf(stderr, "gompher %s: %v\n", sub, ferr)
+	}
+	if err != nil {
 		if exitErr, ok := err.(*exec.ExitError); ok {
 			return exitErr.ExitCode()
 		}
