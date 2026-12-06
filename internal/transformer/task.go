@@ -7,141 +7,124 @@ import (
 	"github.com/gomphermp/gomphermp/internal/parser"
 )
 
-// transformTask rewrites a //gompher task directive.
-//
-//   - No clauses:                   runtime.Task(func() { body })
-//   - depend only:                  runtime.TaskWithDepend(func() { body }, ins, outs, inouts)
-//   - firstprivate(x):              _fp_x := x; runtime.Task(func() { x := _fp_x; body })
-//   - private(x):                   runtime.Task(func() { var x T; body })
-//   - shared(x):                    silently ignored - Go closures share by reference by default
-//   - combinations of the above are supported
-func transformTask(result *parser.ParseResult, d parser.TaskDirective) error {
-	var fpVars, pvVars []string
-	var ins, outs, inouts []string
-
-	for _, clause := range d.Clauses {
-		switch c := clause.(type) {
-		case parser.DependClause:
-			switch c.DepType {
-			case "in":
-				ins = append(ins, c.Vars...)
-			case "out":
-				outs = append(outs, c.Vars...)
-			case "inout":
-				inouts = append(inouts, c.Vars...)
-			}
-		case parser.FirstPrivateClause:
-			fpVars = append(fpVars, c.Vars...)
-		case parser.PrivateClause:
-			pvVars = append(pvVars, c.Vars...)
-		// SharedClause: silently ignored
-		}
+// transformTask rewrites //gompher task. The task is attached to the nearest
+// TaskScope, else the nearest Thread, else a nil TaskScope (which is nil-safe
+// and runs synchronously outside any parallel region).
+func (c *fileContext) transformTask(p *directivePlan) error {
+	d, ok := p.dir.(parser.TaskDirective)
+	if !ok {
+		return fmt.Errorf("line %d: expected task directive", p.line)
 	}
-
-	hasDep := len(ins) > 0 || len(outs) > 0 || len(inouts) > 0
-	hasFP := len(fpVars) > 0
-	hasPV := len(pvVars) > 0
-
-	// Fast paths when no private/firstprivate clauses are present.
-	if !hasFP && !hasPV {
-		if !hasDep {
-			return transformBlockDirective(result, d.Node, d.Pos, d.Line, "Task")
-		}
-		// depend-only: TaskWithDepend(func() { body }, ins, outs, inouts)
-		// Closure is the first argument, unlike other directives, so we cannot
-		// use transformBlockDirective here.
-		body, ok := d.Node.(*ast.BlockStmt)
-		if !ok {
-			return fmt.Errorf("Task at line %d: expected *ast.BlockStmt, got %T", d.Line, d.Node)
-		}
-		call := buildRuntimeCall("TaskWithDepend",
-			buildClosure(body),
-			buildUintptrSlice(ins),
-			buildUintptrSlice(outs),
-			buildUintptrSlice(inouts),
-		)
-		if !replaceBlockStmt(result.File, body, call) {
-			return fmt.Errorf("Task at line %d: body block not found in AST", d.Line)
-		}
-		removeDirectiveComment(result.File, d.Pos)
-		ensureUnsafeImport(result.File)
-		return nil
-	}
-
-	// private/firstprivate path.
 	body, ok := d.Node.(*ast.BlockStmt)
 	if !ok {
-		return fmt.Errorf("Task at line %d: expected *ast.BlockStmt, got %T", d.Line, d.Node)
+		return fmt.Errorf("line %d: task requires a block, got %T", p.line, d.Node)
 	}
 
-	// Build statements to prepend inside the closure body.
-	var closurePrefix []ast.Stmt
-
-	// private(x): var x T - zero-initialized, shadows outer x.
-	for _, v := range pvVars {
-		typeExpr, err := resolveVarType(result.FileSet, result.File, v, d.Pos)
-		if err != nil {
-			return fmt.Errorf("Task at line %d: %w", d.Line, err)
-		}
-		closurePrefix = append(closurePrefix, buildPrivateVarDecl(v, typeExpr))
+	data, err := c.gatherDataClauses(p)
+	if err != nil {
+		return fmt.Errorf("line %d: %w", p.line, err)
 	}
 
-	// firstprivate(x): x := _fp_x - shadows outer x with the captured copy.
-	if hasFP {
-		closurePrefix = append(closurePrefix, buildFirstprivateShadow(fpVars))
+	stmts := data.regionDecls(true)
+	stmts = append(stmts, body.List...)
+	closure := buildClosureWithParams(
+		&ast.BlockStmt{List: stmts},
+		ident(p.scopeVar), buildTaskScopePtrType(c.runtimeName),
+	)
+
+	receiver := c.taskReceiver(p)
+	deps, hasDeps, err := c.buildDependSlice(p, d.Clauses)
+	if err != nil {
+		return fmt.Errorf("line %d: %w", p.line, err)
 	}
 
-	modifiedBody := &ast.BlockStmt{List: append(closurePrefix, body.List...)}
-	closure := buildClosure(modifiedBody)
+	ifClause, hasIf := findIf(d.Clauses)
 
-	var call ast.Stmt
-	if hasDep {
-		call = buildRuntimeCall("TaskWithDepend",
-			closure,
-			buildUintptrSlice(ins),
-			buildUintptrSlice(outs),
-			buildUintptrSlice(inouts),
-		)
-	} else {
-		call = buildRuntimeCall("Task", closure)
-	}
-
-	if hasFP {
-		// Inject the capture assignment (_fp_x := x) immediately before the
-		// Task call in the surrounding block, then replace body with the call.
-		captureStmt := buildFirstprivateCapture(fpVars)
-		if !replaceBlockStmtWithPrefix(result.File, body, call, []ast.Stmt{captureStmt}) {
-			return fmt.Errorf("Task at line %d: body block not found in AST", d.Line)
+	var call ast.Expr
+	if hasDeps {
+		if hasIf {
+			call = methodCall(receiver, "TaskWithDependIf", ifClause.Expr, deps, closure)
+		} else {
+			call = methodCall(receiver, "TaskWithDepend", deps, closure)
 		}
 	} else {
-		if !replaceBlockStmt(result.File, body, call) {
-			return fmt.Errorf("Task at line %d: body block not found in AST", d.Line)
+		if hasIf {
+			call = methodCall(receiver, "TaskIf", ifClause.Expr, closure)
+		} else {
+			call = methodCall(receiver, "Task", closure)
 		}
 	}
 
-	removeDirectiveComment(result.File, d.Pos)
-	if hasDep {
-		ensureUnsafeImport(result.File)
-	}
-	return nil
+	repl := append(data.captures(), exprStmt(call))
+	return c.replacePlanWithBlock(p, repl)
 }
 
-// transformTaskwait rewrites a //gompher taskwait directive into runtime.Taskwait().
-// Unlike block directives, taskwait has no associated AST node - it is a standalone
-// sync point. The call is spliced into the parent block at the directive's position.
-func transformTaskwait(result *parser.ParseResult, d parser.TaskwaitDirective) error {
-	call := buildRuntimeCall("Taskwait")
-	if !insertCallAtPos(result.File, d.Pos, call) {
-		return fmt.Errorf("Taskwait at line %d: could not find containing block", d.Line)
+// buildDependSlice builds []runtime.Dep{runtime.In(&e), runtime.Out(&e), ...}.
+func (c *fileContext) buildDependSlice(p *directivePlan, clauses []parser.Clause) (ast.Expr, bool, error) {
+	var elems []ast.Expr
+	for _, dep := range dependClauses(clauses) {
+		fn := "In"
+		switch dep.Type {
+		case "out":
+			fn = "Out"
+		case "inout":
+			fn = "InOut"
+		}
+		for _, expr := range dep.Exprs {
+			if expr == nil {
+				continue
+			}
+			// Depend expressions are parsed out of the directive comment, so they
+			// are not part of the type-checked AST; use a syntactic check here.
+			if !syntacticallyAddressable(expr) {
+				return nil, false, fmt.Errorf("depend(%s): %s is not addressable", dep.Type, exprString(expr))
+			}
+			elems = append(elems, buildRuntimeCallExpr(c.runtimeName, fn, addrOf(expr)))
+		}
 	}
-	removeDirectiveComment(result.File, d.Pos)
-	return nil
+	if len(elems) == 0 {
+		return nil, false, nil
+	}
+	depType := buildRuntimeExpr(c.runtimeName, "Dep")
+	return buildSlice(depType, elems), true, nil
 }
 
-// transformTaskgroup rewrites a //gompher taskgroup directive into
-// runtime.Taskgroup(func() { body }). Taskgroup waits for all descendant
-// tasks in its scope to complete, unlike Taskwait which only waits for
-// direct children.
-func transformTaskgroup(result *parser.ParseResult, d parser.TaskgroupDirective) error {
-	return transformBlockDirective(result, d.Node, d.Pos, d.Line, "Taskgroup")
+func syntacticallyAddressable(e ast.Expr) bool {
+	switch v := e.(type) {
+	case *ast.Ident:
+		return v.Name != "_"
+	case *ast.SelectorExpr, *ast.IndexExpr, *ast.StarExpr:
+		return true
+	case *ast.ParenExpr:
+		return syntacticallyAddressable(v.X)
+	}
+	return false
+}
+
+// transformTaskgroup rewrites //gompher taskgroup. It uses the nearest task
+// scope, else the nearest thread, else the package-level Taskgroup.
+func (c *fileContext) transformTaskgroup(p *directivePlan) error {
+	d, ok := p.dir.(parser.TaskgroupDirective)
+	if !ok {
+		return fmt.Errorf("line %d: expected taskgroup directive", p.line)
+	}
+	body, ok := d.Node.(*ast.BlockStmt)
+	if !ok {
+		return fmt.Errorf("line %d: taskgroup requires a block, got %T", p.line, d.Node)
+	}
+	closure := buildClosureWithParams(
+		body,
+		ident(p.scopeVar), buildTaskScopePtrType(c.runtimeName),
+	)
+
+	var call ast.Expr
+	switch {
+	case p.enclosingScopeVar != "":
+		call = methodCall(ident(p.enclosingScopeVar), "Taskgroup", closure)
+	case p.enclosingThreadVar != "":
+		call = methodCall(ident(p.enclosingThreadVar), "Taskgroup", closure)
+	default:
+		call = buildRuntimeCallExpr(c.runtimeName, "Taskgroup", closure)
+	}
+	return c.replacePlan(p, exprStmt(call))
 }
