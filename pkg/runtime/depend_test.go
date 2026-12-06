@@ -1,444 +1,278 @@
 package runtime
 
 import (
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 	"unsafe"
 )
 
-// TestTaskWithDepend_OutBeforeIn verifies that a depend(in:x) task waits for
-// the depend(out:x) task that produces x to complete first.
-func TestTaskWithDepend_OutBeforeIn(t *testing.T) {
-	var x int64
-	var result int64
-	xAddr := uintptr(unsafe.Pointer(&x))
+func TestDepConstructorsAndMerge(t *testing.T) {
+	var x int
+	if d := In(&x); d.kind != DepIn || d.addr != uintptr(unsafe.Pointer(&x)) || d.keepAlive == nil {
+		t.Fatalf("In() = %+v", d)
+	}
+	if d := Out(&x); d.kind != DepOut {
+		t.Fatalf("Out() kind = %d, want DepOut", d.kind)
+	}
+	if d := InOut(&x); d.kind != DepInOut {
+		t.Fatalf("InOut() kind = %d, want DepInOut", d.kind)
+	}
 
-	Taskgroup(func() {
-		TaskWithDepend(func() {
-			time.Sleep(20 * time.Millisecond)
-			atomic.StoreInt64(&x, 99)
-		}, nil, []uintptr{xAddr}, nil) // out:x
-
-		TaskWithDepend(func() {
-			atomic.StoreInt64(&result, atomic.LoadInt64(&x))
-		}, []uintptr{xAddr}, nil, nil) // in:x
+	addr := uintptr(unsafe.Pointer(&x))
+	deps := dedupeDeps([]Dep{
+		{addr: addr, kind: DepIn},
+		{addr: addr, kind: DepOut},
+		{addr: addr, kind: DepIn},
 	})
+	if len(deps) != 1 || deps[0].kind != DepInOut {
+		t.Fatalf("dedupeDeps = %+v, want one DepInOut", deps)
+	}
+}
 
+func TestDep_RAW(t *testing.T) {
+	var x, result int
+	_ = result
+	Taskgroup(func(g *TaskScope) {
+		g.TaskWithDepend([]Dep{Out(&x)}, func(*TaskScope) {
+			time.Sleep(2 * time.Millisecond)
+			x = 99
+		})
+		g.TaskWithDepend([]Dep{In(&x)}, func(*TaskScope) {
+			result = x
+		})
+	})
 	if result != 99 {
-		t.Errorf("in task read x=%d before out task wrote it; expected 99", result)
+		t.Fatalf("reader saw x=%d, want 99", result)
 	}
 }
 
-// TestTaskWithDepend_InoutChain verifies that inout dependencies serialize a
-// pipeline of tasks on the same token in submission order.
-func TestTaskWithDepend_InoutChain(t *testing.T) {
-	var buf int64
-	bufAddr := uintptr(unsafe.Pointer(&buf))
-
-	Taskgroup(func() {
-		TaskWithDepend(func() {
-			atomic.StoreInt64(&buf, 1)
-		}, nil, []uintptr{bufAddr}, nil) // out
-
-		TaskWithDepend(func() {
-			atomic.AddInt64(&buf, 1)
-		}, nil, nil, []uintptr{bufAddr}) // inout
-
-		TaskWithDepend(func() {
-			atomic.AddInt64(&buf, 1)
-		}, nil, nil, []uintptr{bufAddr}) // inout
+func TestDep_WAR(t *testing.T) {
+	x := 5
+	readDone := 0
+	writerSawReader := 0
+	Taskgroup(func(g *TaskScope) {
+		g.TaskWithDepend([]Dep{In(&x)}, func(*TaskScope) {
+			if x != 5 {
+				t.Errorf("reader saw x=%d, want 5", x)
+			}
+			readDone = 1
+		})
+		g.TaskWithDepend([]Dep{Out(&x)}, func(*TaskScope) {
+			if readDone != 1 {
+				t.Errorf("writer ran before reader")
+			}
+			writerSawReader = 1
+			x = 10
+		})
 	})
-
-	if buf != 3 {
-		t.Errorf("expected buf=3 after pipeline, got %d", buf)
+	if writerSawReader != 1 || x != 10 {
+		t.Fatalf("WAR ordering failed: writerSawReader=%d x=%d", writerSawReader, x)
 	}
 }
 
-// TestTaskWithDepend_ConsecutiveWriters verifies that a second depend(out:x) task
-// waits for the first depend(out:x) task on the same address to complete.
-func TestTaskWithDepend_ConsecutiveWriters(t *testing.T) {
-	var x int64
-	xAddr := uintptr(unsafe.Pointer(&x))
-
-	Taskgroup(func() {
-		TaskWithDepend(func() {
-			time.Sleep(20 * time.Millisecond)
-			atomic.StoreInt64(&x, 1)
-		}, nil, []uintptr{xAddr}, nil) // first out:x
-
-		TaskWithDepend(func() {
-			atomic.StoreInt64(&x, atomic.LoadInt64(&x)+1)
-		}, nil, []uintptr{xAddr}, nil) // second out:x - must wait for first
+func TestDep_WAW(t *testing.T) {
+	var x int
+	Taskgroup(func(g *TaskScope) {
+		g.TaskWithDepend([]Dep{Out(&x)}, func(*TaskScope) {
+			time.Sleep(3 * time.Millisecond)
+			x = 1
+		})
+		g.TaskWithDepend([]Dep{Out(&x)}, func(*TaskScope) {
+			x = 2
+		})
 	})
-
 	if x != 2 {
-		t.Errorf("expected x=2 after two serialized writers, got %d", x)
+		t.Fatalf("x=%d, want 2 (second writer last)", x)
 	}
 }
 
-// TestTaskWithDepend_IndependentTokens verifies tasks on different dependency
-// tokens are not serialized and both execute correctly.
-func TestTaskWithDepend_IndependentTokens(t *testing.T) {
-	var x, y int64
-	xAddr := uintptr(unsafe.Pointer(&x))
-	yAddr := uintptr(unsafe.Pointer(&y))
-
-	Taskgroup(func() {
-		TaskWithDepend(func() {
-			atomic.StoreInt64(&x, 1)
-		}, nil, []uintptr{xAddr}, nil)
-
-		TaskWithDepend(func() {
-			atomic.StoreInt64(&y, 2)
-		}, nil, []uintptr{yAddr}, nil)
-	})
-
-	if x != 1 {
-		t.Errorf("expected x=1, got %d", x)
-	}
-	if y != 2 {
-		t.Errorf("expected y=2, got %d", y)
-	}
-}
-
-// TestTaskWithDepend_InWithNoWriter verifies that a depend(in:x) task proceeds
-// immediately when no prior depend(out:x) task has claimed that address.
-func TestTaskWithDepend_InWithNoWriter(t *testing.T) {
-	var x int64 = 314
-	var result int64
-	xAddr := uintptr(unsafe.Pointer(&x))
-
-	Taskgroup(func() {
-		TaskWithDepend(func() {
-			atomic.StoreInt64(&result, atomic.LoadInt64(&x))
-		}, []uintptr{xAddr}, nil, nil) // in:x with no prior out:x
-	})
-
-	if result != 314 {
-		t.Errorf("expected result=314, got %d", result)
-	}
-}
-
-// TestTaskWithDepend_MultipleReaders verifies that two depend(in:x) tasks are
-// both unblocked once the shared depend(out:x) predecessor completes, and both
-// observe the written value.
-func TestTaskWithDepend_MultipleReaders(t *testing.T) {
-	var x int64
-	var r1, r2 int64
-	xAddr := uintptr(unsafe.Pointer(&x))
-
-	Taskgroup(func() {
-		TaskWithDepend(func() {
-			time.Sleep(20 * time.Millisecond)
-			atomic.StoreInt64(&x, 555)
-		}, nil, []uintptr{xAddr}, nil) // out:x
-
-		TaskWithDepend(func() {
-			atomic.StoreInt64(&r1, atomic.LoadInt64(&x))
-		}, []uintptr{xAddr}, nil, nil) // in:x
-
-		TaskWithDepend(func() {
-			atomic.StoreInt64(&r2, atomic.LoadInt64(&x))
-		}, []uintptr{xAddr}, nil, nil) // in:x
-	})
-
-	if r1 != 555 {
-		t.Errorf("reader 1 got x=%d, expected 555", r1)
-	}
-	if r2 != 555 {
-		t.Errorf("reader 2 got x=%d, expected 555", r2)
-	}
-}
-
-// TestTaskWithDepend_ReadersDoNotBlockEachOther verifies that two depend(in:x)
-// tasks run concurrently once their shared out:x writer finishes. Implemented
-// as a deadlock trap: each reader waits for the other to signal; if the runtime
-// serialized readers they would deadlock, causing the test to time out.
-func TestTaskWithDepend_ReadersDoNotBlockEachOther(t *testing.T) {
-	var x int64
-	xAddr := uintptr(unsafe.Pointer(&x))
-
-	r1Active := make(chan struct{})
-	r2Active := make(chan struct{})
-	done := make(chan struct{})
-
-	go func() {
-		defer close(done)
-		Taskgroup(func() {
-			TaskWithDepend(func() {
-				atomic.StoreInt64(&x, 1)
-			}, nil, []uintptr{xAddr}, nil) // out:x
-
-			// r1 signals it started, then waits for r2 - would deadlock if serialized.
-			TaskWithDepend(func() {
-				close(r1Active)
-				<-r2Active
-			}, []uintptr{xAddr}, nil, nil) // in:x
-
-			// r2 signals it started, then waits for r1 - would deadlock if serialized.
-			TaskWithDepend(func() {
-				close(r2Active)
-				<-r1Active
-			}, []uintptr{xAddr}, nil, nil) // in:x
+func TestDep_Diamond(t *testing.T) {
+	var x, y, z1, z2, sum int
+	Taskgroup(func(g *TaskScope) {
+		g.TaskWithDepend([]Dep{Out(&x), Out(&y)}, func(*TaskScope) {
+			x = 1
+			y = 2
 		})
-	}()
-
-	select {
-	case <-done:
-	case <-time.After(500 * time.Millisecond):
-		t.Fatal("deadlock: in-tasks appear to be serialized with each other")
-	}
-}
-
-// TestTaskWithDepend_InoutAfterMultipleReaders verifies that an inout:x task
-// waits for all concurrent in:x predecessors before executing.
-func TestTaskWithDepend_InoutAfterMultipleReaders(t *testing.T) {
-	var x int64
-	xAddr := uintptr(unsafe.Pointer(&x))
-	var r1Done, r2Done, inoutSawBoth int64
-
-	Taskgroup(func() {
-		TaskWithDepend(func() {
-			atomic.StoreInt64(&x, 1)
-		}, nil, []uintptr{xAddr}, nil) // out:x
-
-		TaskWithDepend(func() {
-			time.Sleep(10 * time.Millisecond)
-			atomic.StoreInt64(&r1Done, 1)
-		}, []uintptr{xAddr}, nil, nil) // in:x - reader 1
-
-		TaskWithDepend(func() {
-			time.Sleep(20 * time.Millisecond)
-			atomic.StoreInt64(&r2Done, 1)
-		}, []uintptr{xAddr}, nil, nil) // in:x - reader 2
-
-		TaskWithDepend(func() {
-			if atomic.LoadInt64(&r1Done) == 1 && atomic.LoadInt64(&r2Done) == 1 {
-				atomic.StoreInt64(&inoutSawBoth, 1)
-			}
-			atomic.AddInt64(&x, 1)
-		}, nil, nil, []uintptr{xAddr}) // inout:x - must wait for both readers
+		g.TaskWithDepend([]Dep{In(&x), Out(&z1)}, func(*TaskScope) {
+			time.Sleep(time.Millisecond)
+			z1 = x * 10
+		})
+		g.TaskWithDepend([]Dep{In(&y), Out(&z2)}, func(*TaskScope) {
+			time.Sleep(time.Millisecond)
+			z2 = y * 10
+		})
+		g.TaskWithDepend([]Dep{In(&z1), In(&z2), Out(&sum)}, func(*TaskScope) {
+			sum = z1 + z2
+		})
 	})
-
-	if atomic.LoadInt64(&inoutSawBoth) != 1 {
-		t.Error("inout task ran before both in-readers completed")
-	}
-	if atomic.LoadInt64(&x) != 2 {
-		t.Errorf("expected x=2 after out+inout, got %d", x)
+	if sum != 30 {
+		t.Fatalf("diamond sum=%d, want 30", sum)
 	}
 }
 
-// TestTaskWithDepend_LongInoutChain verifies that a sequence of 10 inout:x tasks
-// serializes in submission order, producing a final value equal to 10.
-func TestTaskWithDepend_LongInoutChain(t *testing.T) {
-	var buf int64
-	bufAddr := uintptr(unsafe.Pointer(&buf))
+func TestDep_DuplicateAddressNoSelfDeadlock(t *testing.T) {
+	var x int
+	r := runWithTimeout(t, 5*time.Second, "duplicate deps", func() {
+		Taskgroup(func(g *TaskScope) {
+			g.TaskWithDepend([]Dep{In(&x), Out(&x), InOut(&x), In(&x)}, func(*TaskScope) {
+				x = 7
+			})
+		})
+	})
+	if r != nil {
+		t.Fatalf("duplicate deps panicked: %v", r)
+	}
+	if x != 7 {
+		t.Fatalf("x=%d, want 7", x)
+	}
+}
 
-	Taskgroup(func() {
-		for i := int64(1); i <= 10; i++ {
+func TestDep_ParentChildSameAddressNoDeadlock(t *testing.T) {
+	var x int
+	r := runWithTimeout(t, 5*time.Second, "parent-child deps", func() {
+		Taskgroup(func(g *TaskScope) {
+			g.TaskWithDepend([]Dep{Out(&x)}, func(ts *TaskScope) {
+				ts.Taskgroup(func(gg *TaskScope) {
+					gg.TaskWithDepend([]Dep{Out(&x)}, func(*TaskScope) {
+						x++
+					})
+				})
+				x++
+			})
+		})
+	})
+	if r != nil {
+		t.Fatalf("parent-child deps panicked: %v", r)
+	}
+	if x != 2 {
+		t.Fatalf("x=%d, want 2", x)
+	}
+}
+
+func TestDep_ConcurrentGroupsSameAddressIndependent(t *testing.T) {
+	var x int
+	entered := [2]chan struct{}{make(chan struct{}), make(chan struct{})}
+	r := runWithTimeout(t, 5*time.Second, "independent groups", func() {
+		var wg sync.WaitGroup
+		for i := 0; i < 2; i++ {
 			i := i
-			TaskWithDepend(func() {
-				atomic.StoreInt64(&buf, i)
-			}, nil, nil, []uintptr{bufAddr})
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				Taskgroup(func(g *TaskScope) {
+					g.TaskWithDepend([]Dep{Out(&x)}, func(*TaskScope) {
+						close(entered[i])
+						other := entered[1-i]
+						<-other
+					})
+				})
+			}()
 		}
+		wg.Wait()
 	})
-
-	if atomic.LoadInt64(&buf) != 10 {
-		t.Errorf("expected buf=10 after serialized chain, got %d", buf)
+	if r != nil {
+		t.Fatalf("independent taskgroups serialized: %v", r)
 	}
 }
 
-// TestTaskWithDepend_MultipleInTokens verifies a task with in:x and in:y waits
-// for both writers before reading the values they produce.
-func TestTaskWithDepend_MultipleInTokens(t *testing.T) {
-	var x, y, result int64
-	xAddr := uintptr(unsafe.Pointer(&x))
-	yAddr := uintptr(unsafe.Pointer(&y))
-
-	Taskgroup(func() {
-		TaskWithDepend(func() {
-			time.Sleep(20 * time.Millisecond)
-			atomic.StoreInt64(&x, 10)
-		}, nil, []uintptr{xAddr}, nil) // out:x
-
-		TaskWithDepend(func() {
-			time.Sleep(30 * time.Millisecond)
-			atomic.StoreInt64(&y, 20)
-		}, nil, []uintptr{yAddr}, nil) // out:y
-
-		TaskWithDepend(func() {
-			atomic.StoreInt64(&result, atomic.LoadInt64(&x)+atomic.LoadInt64(&y))
-		}, []uintptr{xAddr, yAddr}, nil, nil) // in:x, in:y
-	})
-
-	if result != 30 {
-		t.Errorf("expected result=30 (x+y after both writers), got %d", result)
-	}
-}
-
-// TestTaskWithDepend_MultipleOutTokens verifies that a task declaring out:x and
-// out:y blocks subsequent in:x and in:y readers on both addresses.
-func TestTaskWithDepend_MultipleOutTokens(t *testing.T) {
-	var x, y, rx, ry int64
-	xAddr := uintptr(unsafe.Pointer(&x))
-	yAddr := uintptr(unsafe.Pointer(&y))
-
-	Taskgroup(func() {
-		TaskWithDepend(func() {
-			time.Sleep(20 * time.Millisecond)
-			atomic.StoreInt64(&x, 5)
-			atomic.StoreInt64(&y, 7)
-		}, nil, []uintptr{xAddr, yAddr}, nil) // out:x, out:y
-
-		TaskWithDepend(func() {
-			atomic.StoreInt64(&rx, atomic.LoadInt64(&x))
-		}, []uintptr{xAddr}, nil, nil) // in:x
-
-		TaskWithDepend(func() {
-			atomic.StoreInt64(&ry, atomic.LoadInt64(&y))
-		}, []uintptr{yAddr}, nil, nil) // in:y
-	})
-
-	if rx != 5 {
-		t.Errorf("rx: expected 5, got %d", rx)
-	}
-	if ry != 7 {
-		t.Errorf("ry: expected 7, got %d", ry)
-	}
-}
-
-// TestTaskWithDepend_OutThenInThenOut verifies the three-stage pipeline
-// out → in → out: the second writer must observe that the reader completed
-// before it runs, which in turn observed the first writer.
-func TestTaskWithDepend_OutThenInThenOut(t *testing.T) {
-	var x int64
-	xAddr := uintptr(unsafe.Pointer(&x))
-	var phase1, phase2, phase3 int64
-
-	Taskgroup(func() {
-		TaskWithDepend(func() {
-			time.Sleep(10 * time.Millisecond)
-			atomic.StoreInt64(&x, 1)
-			atomic.StoreInt64(&phase1, 1)
-		}, nil, []uintptr{xAddr}, nil) // first out:x
-
-		TaskWithDepend(func() {
-			if atomic.LoadInt64(&phase1) == 1 {
-				atomic.StoreInt64(&phase2, atomic.LoadInt64(&x))
-			}
-		}, []uintptr{xAddr}, nil, nil) // in:x
-
-		TaskWithDepend(func() {
-			atomic.StoreInt64(&phase3, atomic.LoadInt64(&phase2))
-			atomic.StoreInt64(&x, 2)
-		}, nil, []uintptr{xAddr}, nil) // second out:x
-	})
-
-	if atomic.LoadInt64(&x) != 2 {
-		t.Errorf("expected x=2 after second writer, got %d", x)
-	}
-	if atomic.LoadInt64(&phase2) != 1 {
-		t.Errorf("reader did not observe first writer (phase2=%d)", phase2)
-	}
-	if atomic.LoadInt64(&phase3) != 1 {
-		t.Errorf("second writer did not observe reader (phase3=%d)", phase3)
-	}
-}
-
-// TestTaskWithDepend_InAfterInout verifies that a depend(in:x) task submitted
-// after a depend(inout:x) task waits for the inout task to complete, because
-// inout registers itself as the new writer.
-func TestTaskWithDepend_InAfterInout(t *testing.T) {
-	var x, result int64
-	xAddr := uintptr(unsafe.Pointer(&x))
-
-	Taskgroup(func() {
-		TaskWithDepend(func() {
-			time.Sleep(20 * time.Millisecond)
-			atomic.StoreInt64(&x, 808)
-		}, nil, nil, []uintptr{xAddr}) // inout:x - acts as writer
-
-		TaskWithDepend(func() {
-			atomic.StoreInt64(&result, atomic.LoadInt64(&x))
-		}, []uintptr{xAddr}, nil, nil) // in:x - must see x=808
-	})
-
-	if result != 808 {
-		t.Errorf("expected result=808, got %d", result)
-	}
-}
-
-// TestTaskWithDepend_NoDeadlock verifies that a chain of inout-dependent tasks
-// completes in finite time with no deadlock.
-func TestTaskWithDepend_NoDeadlock(t *testing.T) {
-	done := make(chan struct{})
-
-	go func() {
-		defer close(done)
-		var x int64
-		xAddr := uintptr(unsafe.Pointer(&x))
-
-		Taskgroup(func() {
-			for i := 0; i < 20; i++ {
-				TaskWithDepend(func() {
-					atomic.AddInt64(&x, 1)
-				}, nil, nil, []uintptr{xAddr})
-			}
+func TestDep_PanicStillReleasesSuccessors(t *testing.T) {
+	var x int
+	var successorRan atomic.Int32
+	r := runWithTimeout(t, 5*time.Second, "dep panic", func() {
+		Taskgroup(func(g *TaskScope) {
+			g.TaskWithDepend([]Dep{Out(&x)}, func(*TaskScope) {
+				panic("dep-boom")
+			})
+			g.TaskWithDepend([]Dep{In(&x)}, func(*TaskScope) {
+				successorRan.Add(1)
+			})
 		})
-	}()
-
-	select {
-	case <-done:
-	case <-time.After(2 * time.Second):
-		t.Fatal("TaskWithDepend chain deadlocked")
+	})
+	if r != "dep-boom" {
+		t.Fatalf("recovered %v, want dep-boom", r)
+	}
+	if successorRan.Load() != 1 {
+		t.Fatalf("successor did not run after predecessor panic")
 	}
 }
 
-// TestTaskWithDepend_StressNoRace runs 50 inout tasks on the same token using
-// a non-atomic increment, relying entirely on dependency serialization for
-// correctness. Any missed dependency would produce a wrong final count.
-func TestTaskWithDepend_StressNoRace(t *testing.T) {
-	const n = 50
-	var counter int64
-	counterAddr := uintptr(unsafe.Pointer(&counter))
+func TestDep_RepeatedInTasksArePruned(t *testing.T) {
+	root := NewTaskScope()
+	var x int
+	for i := 0; i < 500; i++ {
+		root.TaskWithDepend([]Dep{In(&x)}, func(*TaskScope) {
+			_ = x
+		})
+		root.Taskwait()
+	}
+	root.waitSubtree()
 
-	Taskgroup(func() {
+	addr := uintptr(unsafe.Pointer(&x))
+	root.depMu.Lock()
+	e := root.deps[addr]
+	root.depMu.Unlock()
+	if e != nil && (e.writer != nil || len(e.readers) != 0) {
+		t.Fatalf("dep entry not pruned: writer=%v readers=%d", e.writer, len(e.readers))
+	}
+}
+
+func TestDep_InOutChainSerializesNonAtomicCounter(t *testing.T) {
+	const n = 200
+	counter := 0
+	Taskgroup(func(g *TaskScope) {
 		for i := 0; i < n; i++ {
-			TaskWithDepend(func() {
-				// Non-atomic: correct only if inout serializes all tasks.
+			g.TaskWithDepend([]Dep{InOut(&counter)}, func(*TaskScope) {
 				v := counter
 				v++
 				counter = v
-			}, nil, nil, []uintptr{counterAddr})
+			})
 		}
 	})
-
 	if counter != n {
-		t.Errorf("expected counter=%d, got %d (data race in dependency ordering)", n, counter)
+		t.Fatalf("counter=%d, want %d (dependency serialization broken)", counter, n)
 	}
 }
 
-// TestClaimDeps_PrunesFinishedWriter covers the prune path in claimDeps (and the
-// closed-channel branch of isClosed): when an in-dependency's prior writer has
-// already finished (its done channel is closed) claimDeps drops it instead of
-// returning it as a signal to wait on.
-func TestClaimDeps_PrunesFinishedWriter(t *testing.T) {
-	var v int
-	addr := uintptr(unsafe.Pointer(&v))
-
-	// Register a writer for addr, then mark it finished by closing its channel.
-	writerDone := make(chan struct{})
-	claimDeps(writerDone, nil, []uintptr{addr}, nil) // out:addr
-	close(writerDone)
-
-	// A new reader of addr must not wait on the finished writer; it is pruned.
-	readerDone := make(chan struct{})
-	signals := claimDeps(readerDone, []uintptr{addr}, nil, nil) // in:addr
-	if len(signals) != 0 {
-		t.Errorf("expected no signals (finished writer pruned), got %d", len(signals))
+func TestDep_MultipleTokens(t *testing.T) {
+	var x, y, result int
+	Taskgroup(func(g *TaskScope) {
+		g.TaskWithDepend([]Dep{Out(&x)}, func(*TaskScope) {
+			time.Sleep(2 * time.Millisecond)
+			x = 10
+		})
+		g.TaskWithDepend([]Dep{Out(&y)}, func(*TaskScope) {
+			time.Sleep(3 * time.Millisecond)
+			y = 20
+		})
+		g.TaskWithDepend([]Dep{In(&x), In(&y)}, func(*TaskScope) {
+			result = x + y
+		})
+	})
+	if result != 30 {
+		t.Fatalf("result=%d, want 30", result)
 	}
-	if e := getOrCreateEntry(addr); e.writerDone != nil {
-		t.Error("expected the finished writer to be pruned (writerDone == nil)")
+}
+
+func TestDep_ReadersRunConcurrently(t *testing.T) {
+	var x int
+	r1 := make(chan struct{})
+	r2 := make(chan struct{})
+	r := runWithTimeout(t, 5*time.Second, "concurrent readers", func() {
+		Taskgroup(func(g *TaskScope) {
+			g.TaskWithDepend([]Dep{Out(&x)}, func(*TaskScope) { x = 1 })
+			g.TaskWithDepend([]Dep{In(&x)}, func(*TaskScope) {
+				close(r1)
+				<-r2
+			})
+			g.TaskWithDepend([]Dep{In(&x)}, func(*TaskScope) {
+				close(r2)
+				<-r1
+			})
+		})
+	})
+	if r != nil {
+		t.Fatalf("readers were serialized: %v", r)
 	}
 }

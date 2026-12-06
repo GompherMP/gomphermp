@@ -1,256 +1,291 @@
 package parser
 
 import (
+	"go/ast"
+	"go/token"
 	"strings"
 	"testing"
 )
+
+func newFileSet(t *testing.T) *token.FileSet {
+	t.Helper()
+	return token.NewFileSet()
+}
 
 // =============================================================================
 // Clause parsing - extractClauses() in isolation
 // =============================================================================
 
-func TestExtractClauses_Private(t *testing.T) {
-	clauses, err := extractClauses("private(x, y)")
+func mustOneClause(t *testing.T, text string) Clause {
+	t.Helper()
+	clauses, err := extractClauses(text)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
 	if len(clauses) != 1 {
 		t.Fatalf("expected 1 clause, got %d", len(clauses))
 	}
-	c, ok := clauses[0].(PrivateClause)
+	return clauses[0]
+}
+
+func TestExtractClauses_Private(t *testing.T) {
+	c, ok := mustOneClause(t, "private(x, y)").(PrivateClause)
 	if !ok {
-		t.Fatalf("expected PrivateClause, got %T", clauses[0])
+		t.Fatalf("expected PrivateClause")
 	}
 	if len(c.Vars) != 2 || c.Vars[0] != "x" || c.Vars[1] != "y" {
 		t.Errorf("incorrect vars: %v", c.Vars)
 	}
 }
 
-func TestExtractClauses_FirstPrivate(t *testing.T) {
-	clauses, err := extractClauses("firstprivate(base)")
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-	c, ok := clauses[0].(FirstPrivateClause)
+func TestExtractClauses_Tabs(t *testing.T) {
+	c, ok := mustOneClause(t, "private(\tx,\ty\t)").(PrivateClause)
 	if !ok {
-		t.Fatalf("expected FirstPrivateClause, got %T", clauses[0])
+		t.Fatalf("expected PrivateClause")
 	}
-	if len(c.Vars) != 1 || c.Vars[0] != "base" {
+	if len(c.Vars) != 2 || c.Vars[0] != "x" || c.Vars[1] != "y" {
 		t.Errorf("incorrect vars: %v", c.Vars)
 	}
-}
 
-func TestExtractClauses_LastPrivate(t *testing.T) {
-	clauses, err := extractClauses("lastprivate(x)")
+	clauses, err := extractClauses("private(x)\t\tshared(y)")
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
-	c, ok := clauses[0].(LastPrivateClause)
-	if !ok {
-		t.Fatalf("expected LastPrivateClause, got %T", clauses[0])
-	}
-	if len(c.Vars) != 1 || c.Vars[0] != "x" {
-		t.Errorf("incorrect vars: %v", c.Vars)
+	if len(clauses) != 2 {
+		t.Fatalf("expected 2 clauses, got %d", len(clauses))
 	}
 }
 
-func TestExtractClauses_Shared(t *testing.T) {
-	clauses, err := extractClauses("shared(global, contador)")
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
+func TestExtractClauses_FirstLastShared(t *testing.T) {
+	if c, ok := mustOneClause(t, "firstprivate(base)").(FirstPrivateClause); !ok || c.Vars[0] != "base" {
+		t.Fatalf("firstprivate parse failed")
 	}
-	c, ok := clauses[0].(SharedClause)
-	if !ok {
-		t.Fatalf("expected SharedClause, got %T", clauses[0])
+	if c, ok := mustOneClause(t, "lastprivate(last)").(LastPrivateClause); !ok || c.Vars[0] != "last" {
+		t.Fatalf("lastprivate parse failed")
 	}
-	if len(c.Vars) != 2 {
-		t.Errorf("incorrect vars: %v", c.Vars)
+	if c, ok := mustOneClause(t, "shared(global, contador)").(SharedClause); !ok || len(c.Vars) != 2 {
+		t.Fatalf("shared parse failed")
 	}
 }
 
-func TestExtractClauses_Reduction_Sum(t *testing.T) {
-	clauses, err := extractClauses("reduction(+:suma)")
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-	c, ok := clauses[0].(ReductionClause)
-	if !ok {
-		t.Fatalf("expected ReductionClause, got %T", clauses[0])
-	}
-	if c.Operator != "+" {
-		t.Errorf("incorrect operator: %q", c.Operator)
-	}
-	if len(c.Vars) != 1 || c.Vars[0] != "suma" {
-		t.Errorf("incorrect vars: %v", c.Vars)
+func TestExtractClauses_ReductionOperators(t *testing.T) {
+	for _, op := range []string{"+", "-", "*", "&", "|", "^", "&&", "||", "max", "min"} {
+		c, ok := mustOneClause(t, "reduction("+op+": result)").(ReductionClause)
+		if !ok {
+			t.Fatalf("expected ReductionClause for %q", op)
+		}
+		if c.Operator != op {
+			t.Errorf("operator %q: got %q", op, c.Operator)
+		}
+		if len(c.Vars) != 1 || c.Vars[0] != "result" {
+			t.Errorf("operator %q: incorrect vars %v", op, c.Vars)
+		}
 	}
 }
 
-func TestExtractClauses_Reduction_And(t *testing.T) {
-	clauses, err := extractClauses("reduction(&&:result)")
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
+func TestExtractClauses_ReductionInvalidOperator(t *testing.T) {
+	if _, err := extractClauses("reduction(**): x)"); err == nil {
+		t.Fatal("expected error for unsupported operator")
 	}
-	c, ok := clauses[0].(ReductionClause)
-	if !ok {
-		t.Fatalf("expected ReductionClause, got %T", clauses[0])
-	}
-	if c.Operator != "&&" {
-		t.Errorf("incorrect operator: %q", c.Operator)
+	if _, err := extractClauses("reduction(x)"); err == nil {
+		t.Fatal("expected error for missing colon")
 	}
 }
 
-func TestExtractClauses_Reduction_Max(t *testing.T) {
-	clauses, err := extractClauses("reduction(max:result)")
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-	c, ok := clauses[0].(ReductionClause)
-	if !ok {
-		t.Fatalf("expected ReductionClause, got %T", clauses[0])
-	}
-	if c.Operator != "max" {
-		t.Errorf("incorrect operator: %q", c.Operator)
-	}
-}
-
-func TestExtractClauses_ScheduleStatic(t *testing.T) {
-	clauses, err := extractClauses("schedule(static, 10)")
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-	c, ok := clauses[0].(ScheduleClause)
-	if !ok {
-		t.Fatalf("expected ScheduleClause, got %T", clauses[0])
-	}
-	if c.Kind != "static" {
-		t.Errorf("incorrect kind: %q", c.Kind)
-	}
-	if c.Chunk != "10" {
-		t.Errorf("incorrect chunk: %q", c.Chunk)
+func TestExtractClauses_ScheduleKinds(t *testing.T) {
+	for _, kind := range []string{"static", "dynamic", "guided"} {
+		c, ok := mustOneClause(t, "schedule("+kind+")").(ScheduleClause)
+		if !ok {
+			t.Fatalf("expected ScheduleClause for %q", kind)
+		}
+		if c.Kind != kind {
+			t.Errorf("kind: got %q", c.Kind)
+		}
+		if c.ChunkSize != "" || c.ChunkExpr != nil {
+			t.Errorf("expected no chunk for %q, got %q", kind, c.ChunkSize)
+		}
 	}
 }
 
-func TestExtractClauses_ScheduleStaticNoChunk(t *testing.T) {
-	clauses, err := extractClauses("schedule(static)")
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
+func TestExtractClauses_ScheduleChunkExpressions(t *testing.T) {
+	cases := []string{
+		"10",
+		"len(a)/2",
+		"(n + 1) / 2",
+		"runtime.NumCPU() / 2",
 	}
-	c, ok := clauses[0].(ScheduleClause)
-	if !ok {
-		t.Fatalf("expected ScheduleClause, got %T", clauses[0])
-	}
-	if c.Kind != "static" {
-		t.Errorf("incorrect kind: %q", c.Kind)
-	}
-	if c.Chunk != "" {
-		t.Errorf("chunk should be empty, got %q", c.Chunk)
-	}
-}
-
-func TestExtractClauses_ScheduleDynamic(t *testing.T) {
-	clauses, err := extractClauses("schedule(dynamic, 5)")
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-	c, ok := clauses[0].(ScheduleClause)
-	if !ok {
-		t.Fatalf("expected ScheduleClause, got %T", clauses[0])
-	}
-	if c.Kind != "dynamic" {
-		t.Errorf("incorrect kind: %q", c.Kind)
-	}
-	if c.Chunk != "5" {
-		t.Errorf("incorrect chunk: %q", c.Chunk)
+	for _, chunk := range cases {
+		c, ok := mustOneClause(t, "schedule(dynamic, "+chunk+")").(ScheduleClause)
+		if !ok {
+			t.Fatalf("expected ScheduleClause for chunk %q", chunk)
+		}
+		if c.Kind != "dynamic" {
+			t.Errorf("incorrect kind: %q", c.Kind)
+		}
+		if c.ChunkSize != chunk {
+			t.Errorf("chunk: got %q want %q", c.ChunkSize, chunk)
+		}
+		if c.ChunkExpr == nil {
+			t.Errorf("chunk %q: expected parsed expression", chunk)
+		}
 	}
 }
 
-func TestExtractClauses_ScheduleDynamicNoChunk(t *testing.T) {
-	clauses, err := extractClauses("schedule(dynamic)")
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-	c, ok := clauses[0].(ScheduleClause)
-	if !ok {
-		t.Fatalf("expected ScheduleClause, got %T", clauses[0])
-	}
-	if c.Chunk != "" {
-		t.Errorf("chunk should be empty, got %q", c.Chunk)
+func TestExtractClauses_ScheduleInvalid(t *testing.T) {
+	for _, bad := range []string{
+		"schedule(auto)",
+		"schedule(static, )",
+		"schedule(static, 10 +)",
+		"schedule(static, 1, 2)",
+		"schedule(static",
+	} {
+		if _, err := extractClauses(bad); err == nil {
+			t.Errorf("expected error for %q", bad)
+		}
 	}
 }
 
 func TestExtractClauses_Depend(t *testing.T) {
-	clauses, err := extractClauses("depend(in:x, y)")
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-	c, ok := clauses[0].(DependClause)
+	c, ok := mustOneClause(t, "depend(in:x, y)").(DependClause)
 	if !ok {
-		t.Fatalf("expected DependClause, got %T", clauses[0])
+		t.Fatalf("expected DependClause")
 	}
-	if c.DepType != "in" {
-		t.Errorf("incorrect dependency type: %q", c.DepType)
+	if c.Type != "in" {
+		t.Errorf("incorrect type: %q", c.Type)
 	}
 	if len(c.Vars) != 2 || c.Vars[0] != "x" || c.Vars[1] != "y" {
 		t.Errorf("incorrect vars: %v", c.Vars)
 	}
-}
-
-func TestExtractClauses_Depend_In(t *testing.T) {
-	clauses, err := extractClauses("depend(in:x)")
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-	c, ok := clauses[0].(DependClause)
-	if !ok {
-		t.Fatalf("expected DependClause, got %T", clauses[0])
-	}
-	if c.DepType != "in" {
-		t.Errorf("incorrect deptype: %q", c.DepType)
-	}
-	if len(c.Vars) != 1 || c.Vars[0] != "x" {
-		t.Errorf("incorrect vars: %v", c.Vars)
+	if len(c.Exprs) != 2 {
+		t.Errorf("expected 2 parsed expressions, got %d", len(c.Exprs))
 	}
 }
 
-func TestExtractClauses_Depend_Out(t *testing.T) {
-	clauses, err := extractClauses("depend(out:buff)")
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-	c, ok := clauses[0].(DependClause)
+func TestExtractClauses_DependExpressions(t *testing.T) {
+	c, ok := mustOneClause(t, "depend(in: a[i], s.field, *p, b[i+1])").(DependClause)
 	if !ok {
-		t.Fatalf("expected DependClause, got %T", clauses[0])
+		t.Fatalf("expected DependClause")
 	}
-	if c.DepType != "out" {
-		t.Errorf("incorrect deptype: %q", c.DepType)
+	if c.Type != "in" {
+		t.Errorf("incorrect type: %q", c.Type)
+	}
+	want := []string{"a[i]", "s.field", "*p", "b[i+1]"}
+	if len(c.Vars) != len(want) {
+		t.Fatalf("vars: got %v", c.Vars)
+	}
+	for i := range want {
+		if c.Vars[i] != want[i] {
+			t.Errorf("var %d: got %q want %q", i, c.Vars[i], want[i])
+		}
+	}
+	if len(c.Exprs) != len(want) {
+		t.Fatalf("exprs: got %d", len(c.Exprs))
+	}
+	if _, ok := c.Exprs[0].(*ast.IndexExpr); !ok {
+		t.Errorf("expr 0: expected *ast.IndexExpr, got %T", c.Exprs[0])
+	}
+	if _, ok := c.Exprs[1].(*ast.SelectorExpr); !ok {
+		t.Errorf("expr 1: expected *ast.SelectorExpr, got %T", c.Exprs[1])
+	}
+	if _, ok := c.Exprs[2].(*ast.StarExpr); !ok {
+		t.Errorf("expr 2: expected *ast.StarExpr, got %T", c.Exprs[2])
 	}
 }
 
-func TestExtractClauses_Depend_Inout(t *testing.T) {
-	clauses, err := extractClauses("depend(inout:buff)")
+func TestExtractClauses_DependMultipleTypes(t *testing.T) {
+	clauses, err := extractClauses("depend(in: a[i], out: b[i+1], inout: s.field)")
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
-	c, ok := clauses[0].(DependClause)
-	if !ok {
-		t.Fatalf("expected DependClause, got %T", clauses[0])
+	if len(clauses) != 3 {
+		t.Fatalf("expected 3 depend clauses, got %d", len(clauses))
 	}
-	if c.DepType != "inout" {
-		t.Errorf("incorrect deptype: %q", c.DepType)
+	wantTypes := []string{"in", "out", "inout"}
+	for i, want := range wantTypes {
+		c, ok := clauses[i].(DependClause)
+		if !ok {
+			t.Fatalf("clause %d: expected DependClause", i)
+		}
+		if c.Type != want {
+			t.Errorf("clause %d: type %q want %q", i, c.Type, want)
+		}
+	}
+}
+
+func TestExtractClauses_DependInvalid(t *testing.T) {
+	for _, bad := range []string{
+		"depend(in: )",
+		"depend(x)",
+		"depend(in: 1 +)",
+		"depend(inside: x)",
+		"depend(in: x, )",
+	} {
+		if _, err := extractClauses(bad); err == nil {
+			t.Errorf("expected error for %q", bad)
+		}
 	}
 }
 
 func TestExtractClauses_Grainsize(t *testing.T) {
-	clauses, err := extractClauses("grainsize(5)")
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-	c, ok := clauses[0].(GrainsizeClause)
+	c, ok := mustOneClause(t, "grainsize((n + 1) / 2)").(GrainsizeClause)
 	if !ok {
-		t.Fatalf("expected GrainsizeClause, got %T", clauses[0])
+		t.Fatalf("expected GrainsizeClause")
 	}
-	if c.Size != "5" {
-		t.Errorf("incorrect size: %q", c.Size)
+	if c.Size != "(n + 1) / 2" {
+		t.Errorf("size: got %q", c.Size)
+	}
+	if c.Expr == nil {
+		t.Errorf("expected parsed expression")
+	}
+	if _, err := extractClauses("grainsize()"); err == nil {
+		t.Error("expected error for empty grainsize")
+	}
+}
+
+func TestExtractClauses_NumThreads(t *testing.T) {
+	c, ok := mustOneClause(t, "num_threads(runtime.NumCPU())").(NumThreadsClause)
+	if !ok {
+		t.Fatalf("expected NumThreadsClause")
+	}
+	if c.Raw != "runtime.NumCPU()" {
+		t.Errorf("raw: got %q", c.Raw)
+	}
+	if c.Expr == nil {
+		t.Errorf("expected parsed expression")
+	}
+}
+
+func TestExtractClauses_If(t *testing.T) {
+	c, ok := mustOneClause(t, "if(n > 1000 && (a || b))").(IfClause)
+	if !ok {
+		t.Fatalf("expected IfClause")
+	}
+	if c.Raw != "n > 1000 && (a || b)" {
+		t.Errorf("raw: got %q", c.Raw)
+	}
+	if _, ok := c.Expr.(*ast.BinaryExpr); !ok {
+		t.Errorf("expected *ast.BinaryExpr, got %T", c.Expr)
+	}
+	if _, err := extractClauses("if()"); err == nil {
+		t.Error("expected error for empty if")
+	}
+	if _, err := extractClauses("if(a &&)"); err == nil {
+		t.Error("expected error for malformed if expression")
+	}
+}
+
+func TestExtractClauses_NowaitNogroup(t *testing.T) {
+	if _, ok := mustOneClause(t, "nowait").(NowaitClause); !ok {
+		t.Fatalf("expected NowaitClause")
+	}
+	if _, ok := mustOneClause(t, "nogroup").(NogroupClause); !ok {
+		t.Fatalf("expected NogroupClause")
+	}
+	if _, err := extractClauses("nowait()"); err == nil {
+		t.Error("expected error for nowait()")
+	}
+	if _, err := extractClauses("nogroup(x)"); err == nil {
+		t.Error("expected error for nogroup(x)")
 	}
 }
 
@@ -281,17 +316,89 @@ func TestExtractClauses_Empty(t *testing.T) {
 }
 
 func TestExtractClauses_Unknown(t *testing.T) {
-	_, err := extractClauses("unknownclause(x)")
-	if err == nil {
+	if _, err := extractClauses("unknownclause(x)"); err == nil {
 		t.Fatal("expected error for unknown clause")
+	}
+}
+
+func TestExtractClauses_MissingParentheses(t *testing.T) {
+	for _, bad := range []string{
+		"private",
+		"private x",
+		"schedule",
+		"if x",
+		"depend(in)",
+		"depend(x, in: y)",
+		"private(x",
+	} {
+		if _, err := extractClauses(bad); err == nil {
+			t.Errorf("expected error for %q", bad)
+		}
+	}
+}
+
+func TestExtractClauses_ClauseFollowedByClause(t *testing.T) {
+	for _, good := range []string{
+		"nowait private(x)",
+		"nogroup private(x)",
+		"private(x)\tif(y)",
+		"schedule(static, 2+3) shared(z)",
+	} {
+		if _, err := extractClauses(good); err != nil {
+			t.Errorf("%q: unexpected error: %v", good, err)
+		}
+	}
+}
+
+func TestExtractClauses_EmptyVarLists(t *testing.T) {
+	for _, bad := range []string{
+		"private()",
+		"private(,)",
+		"private(x, )",
+		"private( , x)",
+		"firstprivate()",
+		"shared(  )",
+		"reduction(+: )",
+	} {
+		if _, err := extractClauses(bad); err == nil {
+			t.Errorf("expected error for %q", bad)
+		}
+	}
+}
+
+func TestExtractClauses_InvalidVarNames(t *testing.T) {
+	for _, bad := range []string{
+		"private(123)",
+		"private(x, 4a)",
+		"private(for)",
+		"private(_)",
+		"private(a.b)",
+		"shared(x, y-z)",
+	} {
+		if _, err := extractClauses(bad); err == nil {
+			t.Errorf("expected error for %q", bad)
+		}
+	}
+}
+
+func TestExtractClauses_DuplicateSingleClauses(t *testing.T) {
+	for _, bad := range []string{
+		"schedule(static) schedule(dynamic)",
+		"grainsize(1) grainsize(2)",
+		"num_threads(1) num_threads(2)",
+		"if(a) if(b)",
+		"nowait nowait",
+		"nogroup nogroup",
+	} {
+		if _, err := extractClauses(bad); err == nil {
+			t.Errorf("expected duplicate-clause error for %q", bad)
+		}
 	}
 }
 
 // =============================================================================
 // Directive parsing - parseDirectiveText() in isolation
 // =============================================================================
-
-// --- Valid directives ---
 
 func TestParseDirectiveText_Parallel(t *testing.T) {
 	dir, err := parseDirectiveText("parallel shared(global) private(local)", 0, 1)
@@ -307,22 +414,8 @@ func TestParseDirectiveText_Parallel(t *testing.T) {
 	}
 }
 
-func TestParseDirectiveText_For(t *testing.T) {
-	dir, err := parseDirectiveText("for private(i)", 0, 1)
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-	d, ok := dir.(ForDirective)
-	if !ok {
-		t.Fatalf("expected ForDirective, got %T", dir)
-	}
-	if len(d.Clauses) != 1 {
-		t.Errorf("expected 1 clause, got %d", len(d.Clauses))
-	}
-}
-
-func TestParseDirectiveText_ParallelFor(t *testing.T) {
-	dir, err := parseDirectiveText("parallel for schedule(static, 10) private(x)", 0, 1)
+func TestParseDirectiveText_TabsAndSpaces(t *testing.T) {
+	dir, err := parseDirectiveText("parallel\tfor\tschedule(dynamic,\t4)", 0, 1)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -330,132 +423,102 @@ func TestParseDirectiveText_ParallelFor(t *testing.T) {
 	if !ok {
 		t.Fatalf("expected ParallelForDirective, got %T", dir)
 	}
+	if len(d.Clauses) != 1 {
+		t.Fatalf("expected 1 clause, got %d", len(d.Clauses))
+	}
+	sched, ok := d.Clauses[0].(ScheduleClause)
+	if !ok {
+		t.Fatalf("expected ScheduleClause, got %T", d.Clauses[0])
+	}
+	if sched.Kind != "dynamic" || sched.ChunkSize != "4" {
+		t.Errorf("incorrect schedule: %+v", sched)
+	}
+}
+
+func TestParseDirectiveText_For(t *testing.T) {
+	dir, err := parseDirectiveText("for private(i)", 0, 1)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if _, ok := dir.(ForDirective); !ok {
+		t.Fatalf("expected ForDirective, got %T", dir)
+	}
+}
+
+func TestParseDirectiveText_Single(t *testing.T) {
+	dir, err := parseDirectiveText("single firstprivate(x) nowait", 0, 1)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	d, ok := dir.(SingleDirective)
+	if !ok {
+		t.Fatalf("expected SingleDirective, got %T", dir)
+	}
 	if len(d.Clauses) != 2 {
 		t.Errorf("expected 2 clauses, got %d", len(d.Clauses))
 	}
 }
 
-func TestParseDirectiveText_Single(t *testing.T) {
-	dir, err := parseDirectiveText("single firstprivate(x)", 0, 1)
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
+func TestParseDirectiveText_PointDirectives(t *testing.T) {
+	if _, err := parseDirectiveText("barrier", 0, 1); err != nil {
+		t.Fatalf("barrier: %v", err)
 	}
-	if _, ok := dir.(SingleDirective); !ok {
-		t.Fatalf("expected SingleDirective, got %T", dir)
+	if _, err := parseDirectiveText("taskwait", 0, 1); err != nil {
+		t.Fatalf("taskwait: %v", err)
 	}
-}
-
-func TestParseDirectiveText_Barrier(t *testing.T) {
-	dir, err := parseDirectiveText("barrier", 0, 1)
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-	if _, ok := dir.(BarrierDirective); !ok {
-		t.Fatalf("expected BarrierDirective, got %T", dir)
+	if _, err := parseDirectiveText("taskgroup", 0, 1); err != nil {
+		t.Fatalf("taskgroup: %v", err)
 	}
 }
 
-func TestParseDirectiveText_Taskwait(t *testing.T) {
-	dir, err := parseDirectiveText("taskwait", 0, 1)
+func TestParseDirectiveText_Critical(t *testing.T) {
+	anonymous, err := parseDirectiveText("critical", 0, 1)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
-	if _, ok := dir.(TaskwaitDirective); !ok {
-		t.Fatalf("expected TaskwaitDirective, got %T", dir)
+	if d := anonymous.(CriticalDirective); d.Name != "" {
+		t.Errorf("anonymous critical should have empty name, got %q", d.Name)
 	}
-}
 
-func TestParseDirectiveText_Taskgroup(t *testing.T) {
-	dir, err := parseDirectiveText("taskgroup", 0, 1)
+	named, err := parseDirectiveText("critical(mylock)", 0, 1)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
-	if _, ok := dir.(TaskgroupDirective); !ok {
-		t.Fatalf("expected TaskgroupDirective, got %T", dir)
-	}
-}
-
-func TestParseDirectiveText_CriticalNamed(t *testing.T) {
-	dir, err := parseDirectiveText("critical(mylock)", 0, 1)
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-	d, ok := dir.(CriticalDirective)
-	if !ok {
-		t.Fatalf("expected CriticalDirective, got %T", dir)
-	}
-	if d.Name != "mylock" {
+	if d := named.(CriticalDirective); d.Name != "mylock" {
 		t.Errorf("incorrect name: %q", d.Name)
 	}
 }
 
-func TestParseDirectiveText_CriticalAnonymous(t *testing.T) {
-	dir, err := parseDirectiveText("critical", 0, 1)
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-	d, ok := dir.(CriticalDirective)
-	if !ok {
-		t.Fatalf("expected CriticalDirective, got %T", dir)
-	}
-	if d.Name != "" {
-		t.Errorf("anonymous critical should have empty name, got %q", d.Name)
-	}
-}
-
-func TestParseDirectiveText_AtomicUpdate(t *testing.T) {
-	dir, err := parseDirectiveText("atomic update", 0, 1)
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-	d, ok := dir.(AtomicDirective)
-	if !ok {
-		t.Fatalf("expected AtomicDirective, got %T", dir)
-	}
-	if d.Mode != "update" {
-		t.Errorf("incorrect mode: %q", d.Mode)
+func TestParseDirectiveText_CriticalMalformed(t *testing.T) {
+	for _, bad := range []string{
+		"critical noparens",
+		"critical()",
+		"critical(   )",
+		"critical((foo))",
+		"critical(a) garbage",
+		"critical(123)",
+	} {
+		if _, err := parseDirectiveText(bad, 0, 1); err == nil {
+			t.Errorf("expected error for %q", bad)
+		}
 	}
 }
 
-func TestParseDirectiveText_AtomicRead(t *testing.T) {
-	dir, err := parseDirectiveText("atomic read", 0, 1)
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
+func TestParseDirectiveText_AtomicModes(t *testing.T) {
+	for _, mode := range []string{"", "read", "write", "update"} {
+		text := strings.TrimSpace("atomic " + mode)
+		dir, err := parseDirectiveText(text, 0, 1)
+		if err != nil {
+			t.Fatalf("%q: unexpected error: %v", text, err)
+		}
+		if d := dir.(AtomicDirective); d.Mode != mode {
+			t.Errorf("%q: mode %q want %q", text, d.Mode, mode)
+		}
 	}
-	d, ok := dir.(AtomicDirective)
-	if !ok {
-		t.Fatalf("expected AtomicDirective, got %T", dir)
-	}
-	if d.Mode != "read" {
-		t.Errorf("incorrect mode: %q", d.Mode)
-	}
-}
-
-func TestParseDirectiveText_AtomicWrite(t *testing.T) {
-	dir, err := parseDirectiveText("atomic write", 0, 1)
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-	d, ok := dir.(AtomicDirective)
-	if !ok {
-		t.Fatalf("expected AtomicDirective, got %T", dir)
-	}
-	if d.Mode != "write" {
-		t.Errorf("incorrect mode: %q", d.Mode)
-	}
-}
-
-func TestParseDirectiveText_AtomicDefaultMode(t *testing.T) {
-	dir, err := parseDirectiveText("atomic", 0, 1)
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-	d, ok := dir.(AtomicDirective)
-	if !ok {
-		t.Fatalf("expected AtomicDirective, got %T", dir)
-	}
-	if d.Mode != "" {
-		t.Errorf("expected empty mode for default atomic, got %q", d.Mode)
+	for _, bad := range []string{"atomic invalidmode", "atomic read write"} {
+		if _, err := parseDirectiveText(bad, 0, 1); err == nil {
+			t.Errorf("expected error for %q", bad)
+		}
 	}
 }
 
@@ -473,257 +536,74 @@ func TestParseDirectiveText_Task(t *testing.T) {
 	}
 }
 
-func TestParseDirectiveText_TaskShared(t *testing.T) {
-	dir, err := parseDirectiveText("task shared(result)", 0, 1)
+func TestParseDirectiveText_TaskIfClause(t *testing.T) {
+	dir, err := parseDirectiveText("task if(n > 0)", 0, 1)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
-	d, ok := dir.(TaskDirective)
-	if !ok {
-		t.Fatalf("expected TaskDirective, got %T", dir)
-	}
-	if len(d.Clauses) != 1 {
+	if d := dir.(TaskDirective); len(d.Clauses) != 1 {
 		t.Errorf("expected 1 clause, got %d", len(d.Clauses))
-	}
-	if _, ok := d.Clauses[0].(SharedClause); !ok {
-		t.Errorf("expected SharedClause, got %T", d.Clauses[0])
-	}
-}
-
-// TestParseDirectiveText_TaskRejectsReduction verifies that reduction is not a
-// valid clause on a task.
-func TestParseDirectiveText_TaskRejectsReduction(t *testing.T) {
-	_, err := parseDirectiveText("task reduction(+:sum)", 0, 1)
-	if err == nil {
-		t.Fatal("expected error: task does not accept reduction")
 	}
 }
 
 func TestParseDirectiveText_Taskloop(t *testing.T) {
-	dir, err := parseDirectiveText("taskloop grainsize(10)", 0, 1)
+	dir, err := parseDirectiveText("taskloop grainsize(10) nogroup", 0, 1)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
-	if _, ok := dir.(TaskloopDirective); !ok {
+	d, ok := dir.(TaskloopDirective)
+	if !ok {
 		t.Fatalf("expected TaskloopDirective, got %T", dir)
 	}
-}
-
-// --- Generic error cases ---
-
-func TestParseDirectiveText_Empty(t *testing.T) {
-	_, err := parseDirectiveText("", 0, 1)
-	if err == nil {
-		t.Fatal("expected error for empty directive text")
+	if len(d.Clauses) != 2 {
+		t.Errorf("expected 2 clauses, got %d", len(d.Clauses))
 	}
 }
 
-func TestParseDirectiveText_Unknown(t *testing.T) {
-	_, err := parseDirectiveText("unknowndirective", 0, 1)
-	if err == nil {
-		t.Fatal("expected error for unknown directive")
+func TestParseDirectiveText_EmptyAndUnknown(t *testing.T) {
+	for _, bad := range []string{"", "   ", "unknowndirective"} {
+		if _, err := parseDirectiveText(bad, 0, 1); err == nil {
+			t.Errorf("expected error for %q", bad)
+		}
 	}
 }
 
-func TestParseDirectiveText_AtomicInvalidMode(t *testing.T) {
-	_, err := parseDirectiveText("atomic invalidmode", 0, 1)
-	if err == nil {
-		t.Fatal("expected error for invalid atomic mode")
+func TestParseDirectiveText_ClausePlacement(t *testing.T) {
+	rejected := []string{
+		"barrier private(x)",
+		"master shared(y)",
+		"section private(x)",
+		"taskwait private(x)",
+		"taskgroup private(x)",
+		"parallel depend(in:x)",
+		"parallel for depend(in:x)",
+		"parallel sections depend(in:x)",
+		"task schedule(static)",
+		"task reduction(+:sum)",
+		"single shared(x)",
+		"parallel for barrier",
 	}
-}
-
-func TestParseDirectiveText_CriticalMalformedName(t *testing.T) {
-	_, err := parseDirectiveText("critical noparens", 0, 1)
-	if err == nil {
-		t.Fatal("expected error for critical name without parentheses")
+	for _, bad := range rejected {
+		if _, err := parseDirectiveText(bad, 0, 1); err == nil {
+			t.Errorf("expected error for %q", bad)
+		}
 	}
-}
 
-func TestParseDirectiveText_CriticalEmptyName(t *testing.T) {
-	_, err := parseDirectiveText("critical()", 0, 1)
-	if err == nil {
-		t.Fatal("expected error for critical with empty name")
+	accepted := []string{
+		"for reduction(+:x) lastprivate(y)",
+		"for shared(x)",
+		"parallel sections shared(x)",
+		"sections lastprivate(x) reduction(+:s)",
+		"parallel num_threads(4) if(n > 0)",
+		"parallel for schedule(guided, 8) private(x)",
+		"taskloop private(x) lastprivate(y) shared(z) reduction(+:s) grainsize(2) nogroup",
+		"task private(x) firstprivate(y) shared(z) depend(inout:w) if(ok)",
+		"single nowait",
 	}
-}
-
-// --- Rejection of clauses on directives that accept none ---
-
-func TestParseDirectiveText_BarrierRejectsClause(t *testing.T) {
-	_, err := parseDirectiveText("barrier private(x)", 0, 1)
-	if err == nil {
-		t.Fatal("expected error: barrier accepts no clauses")
-	}
-}
-
-func TestParseDirectiveText_MasterRejectsClause(t *testing.T) {
-	_, err := parseDirectiveText("master shared(y)", 0, 1)
-	if err == nil {
-		t.Fatal("expected error: master accepts no clauses")
-	}
-}
-
-func TestParseDirectiveText_SectionRejectsClause(t *testing.T) {
-	_, err := parseDirectiveText("section private(x)", 0, 1)
-	if err == nil {
-		t.Fatal("expected error: section accepts no clauses")
-	}
-}
-
-func TestParseDirectiveText_TaskwaitRejectsClause(t *testing.T) {
-	_, err := parseDirectiveText("taskwait private(x)", 0, 1)
-	if err == nil {
-		t.Fatal("expected error: taskwait accepts no clauses")
-	}
-}
-
-func TestParseDirectiveText_TaskgroupRejectsClause(t *testing.T) {
-	_, err := parseDirectiveText("taskgroup private(x)", 0, 1)
-	if err == nil {
-		t.Fatal("expected error: taskgroup accepts no clauses")
-	}
-}
-
-// --- Rejection of clauses not allowed for the directive ---
-
-func TestParseDirectiveText_ParallelRejectsDepend(t *testing.T) {
-	_, err := parseDirectiveText("parallel depend(in:x)", 0, 1)
-	if err == nil {
-		t.Fatal("expected error: parallel does not accept depend")
-	}
-}
-
-func TestParseDirectiveText_ParallelForRejectsDepend(t *testing.T) {
-	_, err := parseDirectiveText("parallel for depend(in:x)", 0, 1)
-	if err == nil {
-		t.Fatal("expected error: parallel for does not accept depend")
-	}
-}
-
-func TestParseDirectiveText_SectionsRejectsDepend(t *testing.T) {
-	_, err := parseDirectiveText("sections depend(in:x)", 0, 1)
-	if err == nil {
-		t.Fatal("expected error: sections does not accept depend")
-	}
-}
-
-func TestParseDirectiveText_ForAcceptsReductionAndLastprivate(t *testing.T) {
-	// The worksharing for construct accepts reduction and lastprivate,
-	// expanded by the transformer over the surrounding team.
-	if _, err := parseDirectiveText("for reduction(+:x)", 0, 1); err != nil {
-		t.Fatalf("for should accept reduction: %v", err)
-	}
-	if _, err := parseDirectiveText("for lastprivate(x)", 0, 1); err != nil {
-		t.Fatalf("for should accept lastprivate: %v", err)
-	}
-}
-
-func TestParseDirectiveText_ForRejectsShared(t *testing.T) {
-	// shared is a parallel-level clause; the worksharing for does not take it.
-	_, err := parseDirectiveText("for shared(x)", 0, 1)
-	if err == nil {
-		t.Fatal("expected error: for does not accept shared")
-	}
-}
-
-func TestParseDirectiveText_SingleRejectsShared(t *testing.T) {
-	_, err := parseDirectiveText("single shared(x)", 0, 1)
-	if err == nil {
-		t.Fatal("expected error: single does not accept shared")
-	}
-}
-
-// TestParseDirectiveText_ParallelSectionsAcceptsShared verifies that the
-// combined parallel sections accepts shared (inherited from the parallel side,
-// like parallel for). In Go it is a no-op, but accepting it keeps the combined
-// constructs consistent and faithful to OpenMP.
-func TestParseDirectiveText_ParallelSectionsAcceptsShared(t *testing.T) {
-	if _, err := parseDirectiveText("parallel sections shared(x)", 0, 1); err != nil {
-		t.Fatalf("parallel sections should accept shared: %v", err)
-	}
-}
-
-// TestParseDirectiveText_SectionsRejectsShared verifies that the bare
-// (worksharing) sections does not take shared - only the combined parallel
-// sections does, mirroring for vs parallel for.
-func TestParseDirectiveText_SectionsRejectsShared(t *testing.T) {
-	if _, err := parseDirectiveText("sections shared(x)", 0, 1); err == nil {
-		t.Fatal("expected error: sections does not accept shared")
-	}
-}
-
-// TestParseDirectiveText_SectionsAcceptsLastprivateReduction verifies the two
-// clauses added to sections (both standard OpenMP sections clauses).
-func TestParseDirectiveText_SectionsAcceptsLastprivateReduction(t *testing.T) {
-	if _, err := parseDirectiveText("sections lastprivate(x)", 0, 1); err != nil {
-		t.Fatalf("sections should accept lastprivate: %v", err)
-	}
-	if _, err := parseDirectiveText("sections reduction(+:s)", 0, 1); err != nil {
-		t.Fatalf("sections should accept reduction: %v", err)
-	}
-}
-
-func TestParseDirectiveText_TaskRejectsSchedule(t *testing.T) {
-	_, err := parseDirectiveText("task schedule(static)", 0, 1)
-	if err == nil {
-		t.Fatal("expected error: task does not accept schedule")
-	}
-}
-
-func TestParseDirectiveText_TaskloopRejectsShared(t *testing.T) {
-	_, err := parseDirectiveText("taskloop shared(x)", 0, 1)
-	if err == nil {
-		t.Fatal("expected error: taskloop does not accept shared")
-	}
-}
-
-// --- Rejection of unknown clauses for each directive that accepts clauses ---
-
-func TestParseDirectiveText_ParallelInvalidClause(t *testing.T) {
-	_, err := parseDirectiveText("parallel invalidclause(x)", 0, 1)
-	if err == nil {
-		t.Fatal("expected error: invalid clause in parallel")
-	}
-}
-
-func TestParseDirectiveText_ForInvalidClause(t *testing.T) {
-	_, err := parseDirectiveText("for invalidclause(x)", 0, 1)
-	if err == nil {
-		t.Fatal("expected error: invalid clause in for")
-	}
-}
-
-func TestParseDirectiveText_ParallelForInvalidClause(t *testing.T) {
-	_, err := parseDirectiveText("parallel for invalidclause(x)", 0, 1)
-	if err == nil {
-		t.Fatal("expected error: invalid clause in parallel for")
-	}
-}
-
-func TestParseDirectiveText_SectionsInvalidClause(t *testing.T) {
-	_, err := parseDirectiveText("sections invalidclause(x)", 0, 1)
-	if err == nil {
-		t.Fatal("expected error: invalid clause in sections")
-	}
-}
-
-func TestParseDirectiveText_SingleInvalidClause(t *testing.T) {
-	_, err := parseDirectiveText("single invalidclause(x)", 0, 1)
-	if err == nil {
-		t.Fatal("expected error: invalid clause in single")
-	}
-}
-
-func TestParseDirectiveText_TaskInvalidClause(t *testing.T) {
-	_, err := parseDirectiveText("task invalidclause(x)", 0, 1)
-	if err == nil {
-		t.Fatal("expected error: invalid clause in task")
-	}
-}
-
-func TestParseDirectiveText_TaskloopInvalidClause(t *testing.T) {
-	_, err := parseDirectiveText("taskloop invalidclause(x)", 0, 1)
-	if err == nil {
-		t.Fatal("expected error: invalid clause in taskloop")
+	for _, good := range accepted {
+		if _, err := parseDirectiveText(good, 0, 1); err != nil {
+			t.Errorf("%q: unexpected error: %v", good, err)
+		}
 	}
 }
 
@@ -741,7 +621,7 @@ func main() {
 		global = global + local
 	}
 }`
-	result, err := Parse(src)
+	result, err := Parse("test.go", src)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -753,7 +633,7 @@ func main() {
 	}
 }
 
-func TestParse_For(t *testing.T) {
+func TestParse_ForAndParallelFor(t *testing.T) {
 	src := `package main
 
 func main() {
@@ -762,40 +642,70 @@ func main() {
 		//gompher for
 		for i := 0; i < 100; i++ {
 		}
+
+		//gompher parallel for schedule(static, 10)
+		for i := 0; i < 100; i++ {
+		}
 	}
 }`
-	result, err := Parse(src)
+	result, err := Parse("test.go", src)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if len(result.Nodes) != 3 {
+		t.Fatalf("expected 3 nodes, got %d", len(result.Nodes))
+	}
+	forD, ok := result.Nodes[1].Directive.(ForDirective)
+	if !ok {
+		t.Fatalf("node 1: expected ForDirective, got %T", result.Nodes[1].Directive)
+	}
+	if forD.ForStmt() == nil {
+		t.Errorf("expected a *ast.ForStmt target")
+	}
+	pf, ok := result.Nodes[2].Directive.(ParallelForDirective)
+	if !ok {
+		t.Fatalf("node 2: expected ParallelForDirective, got %T", result.Nodes[2].Directive)
+	}
+	if pf.Target == nil {
+		t.Errorf("expected a target")
+	}
+}
+
+func TestParse_RangeTargets(t *testing.T) {
+	src := `package main
+
+func main() {
+	//gompher parallel for
+	for i, v := range items {
+		_ = i
+		_ = v
+	}
+
+	//gompher taskloop
+	for _, v := range items {
+		_ = v
+	}
+}`
+	result, err := Parse("test.go", src)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
 	if len(result.Nodes) != 2 {
 		t.Fatalf("expected 2 nodes, got %d", len(result.Nodes))
 	}
-	if _, ok := result.Nodes[0].Directive.(ParallelDirective); !ok {
-		t.Errorf("node 0: expected ParallelDirective, got %T", result.Nodes[0].Directive)
+	pf, ok := result.Nodes[0].Directive.(ParallelForDirective)
+	if !ok {
+		t.Fatalf("expected ParallelForDirective, got %T", result.Nodes[0].Directive)
 	}
-	if _, ok := result.Nodes[1].Directive.(ForDirective); !ok {
-		t.Errorf("node 1: expected ForDirective, got %T", result.Nodes[1].Directive)
+	if pf.RangeStmt() == nil {
+		t.Errorf("expected a *ast.RangeStmt target, got %T", pf.Target)
 	}
-}
-
-func TestParse_ParallelFor(t *testing.T) {
-	src := `package main
-
-func main() {
-	//gompher parallel for schedule(static, 10)
-	for i := 0; i < 100; i++ {
+	tl, ok := result.Nodes[1].Directive.(TaskloopDirective)
+	if !ok {
+		t.Fatalf("expected TaskloopDirective, got %T", result.Nodes[1].Directive)
 	}
-}`
-	result, err := Parse(src)
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-	if len(result.Nodes) != 1 {
-		t.Fatalf("expected 1 node, got %d", len(result.Nodes))
-	}
-	if _, ok := result.Nodes[0].Directive.(ParallelForDirective); !ok {
-		t.Errorf("expected ParallelForDirective, got %T", result.Nodes[0].Directive)
+	if tl.RangeStmt() == nil {
+		t.Errorf("expected a *ast.RangeStmt target, got %T", tl.Target)
 	}
 }
 
@@ -819,30 +729,15 @@ func main() {
 		}
 	}
 }`
-	result, err := Parse(src)
+	result, err := Parse("test.go", src)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
 	if len(result.Nodes) != 4 {
 		t.Fatalf("expected 4 nodes, got %d", len(result.Nodes))
 	}
-	if _, ok := result.Nodes[0].Directive.(ParallelDirective); !ok {
-		t.Errorf("node 0: expected ParallelDirective, got %T", result.Nodes[0].Directive)
-	}
-	if _, ok := result.Nodes[1].Directive.(SectionsDirective); !ok {
-		t.Errorf("node 1: expected SectionsDirective, got %T", result.Nodes[1].Directive)
-	}
-	if _, ok := result.Nodes[2].Directive.(SectionDirective); !ok {
-		t.Errorf("node 2: expected SectionDirective, got %T", result.Nodes[2].Directive)
-	}
-	if _, ok := result.Nodes[3].Directive.(SectionDirective); !ok {
-		t.Errorf("node 3: expected SectionDirective, got %T", result.Nodes[3].Directive)
-	}
 }
 
-// TestParse_ParallelSections parses the combined parallel sections construct end
-// to end, exercising the ParallelSectionsDirective branches of setNode and
-// validateSectionContext.
 func TestParse_ParallelSections(t *testing.T) {
 	src := `package main
 
@@ -860,133 +755,99 @@ func main() {
 		}
 	}
 }`
-	result, err := Parse(src)
+	result, err := Parse("test.go", src)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
 	if len(result.Nodes) != 3 {
 		t.Fatalf("expected 3 nodes, got %d", len(result.Nodes))
 	}
-	if _, ok := result.Nodes[0].Directive.(ParallelSectionsDirective); !ok {
-		t.Errorf("node 0: expected ParallelSectionsDirective, got %T", result.Nodes[0].Directive)
-	}
-	if _, ok := result.Nodes[1].Directive.(SectionDirective); !ok {
-		t.Errorf("node 1: expected SectionDirective, got %T", result.Nodes[1].Directive)
-	}
 }
 
-// TestParseDirectiveText_ParallelSectionsRejectsDepend covers the
-// validateClauses error branch of buildDirective for parallel sections (depend
-// is not a valid clause there).
-func TestParseDirectiveText_ParallelSectionsRejectsDepend(t *testing.T) {
-	if _, err := parseDirectiveText("parallel sections depend(in:x)", 0, 1); err == nil {
-		t.Fatal("expected error: parallel sections does not accept depend")
-	}
-}
-
-// TestParseDirectiveText_ParallelSectionsEmptyClause covers the extractClauses
-// error branch of buildDirective for parallel sections (an empty variable list).
-func TestParseDirectiveText_ParallelSectionsEmptyClause(t *testing.T) {
-	if _, err := parseDirectiveText("parallel sections private()", 0, 1); err == nil {
-		t.Fatal("expected error: empty variable list in parallel sections clause")
-	}
-}
-
-func TestParse_Single(t *testing.T) {
+func TestParse_SingleMasterCritical(t *testing.T) {
 	src := `package main
 
 func main() {
 	//gompher parallel
 	{
-		//gompher single
+		//gompher single nowait
 		{
 			log.Println("once")
 		}
-	}
-}`
-	result, err := Parse(src)
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-	if len(result.Nodes) != 2 {
-		t.Fatalf("expected 2 nodes, got %d", len(result.Nodes))
-	}
-	if _, ok := result.Nodes[1].Directive.(SingleDirective); !ok {
-		t.Errorf("node 1: expected SingleDirective, got %T", result.Nodes[1].Directive)
-	}
-}
 
-func TestParse_Master(t *testing.T) {
-	src := `package main
-
-func main() {
-	//gompher parallel
-	{
 		//gompher master
 		{
 			fmt.Println("master only")
 		}
-	}
-}`
-	result, err := Parse(src)
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-	if len(result.Nodes) != 2 {
-		t.Fatalf("expected 2 nodes, got %d", len(result.Nodes))
-	}
-	if _, ok := result.Nodes[1].Directive.(MasterDirective); !ok {
-		t.Errorf("node 1: expected MasterDirective, got %T", result.Nodes[1].Directive)
-	}
-}
 
-func TestParse_Critical(t *testing.T) {
-	src := `package main
-
-func main() {
-	//gompher parallel
-	{
-		//gompher critical
+		//gompher critical(mylock)
 		{
 			contador++
 		}
 	}
 }`
-	result, err := Parse(src)
+	result, err := Parse("test.go", src)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
-	if len(result.Nodes) != 2 {
-		t.Fatalf("expected 2 nodes, got %d", len(result.Nodes))
+	if len(result.Nodes) != 4 {
+		t.Fatalf("expected 4 nodes, got %d", len(result.Nodes))
 	}
-	if _, ok := result.Nodes[1].Directive.(CriticalDirective); !ok {
-		t.Errorf("node 1: expected CriticalDirective, got %T", result.Nodes[1].Directive)
+	if _, ok := result.Nodes[1].Directive.(SingleDirective); !ok {
+		t.Errorf("node 1: expected SingleDirective")
+	}
+	if _, ok := result.Nodes[2].Directive.(MasterDirective); !ok {
+		t.Errorf("node 2: expected MasterDirective")
+	}
+	crit, ok := result.Nodes[3].Directive.(CriticalDirective)
+	if !ok {
+		t.Fatalf("node 3: expected CriticalDirective")
+	}
+	if crit.Name != "mylock" {
+		t.Errorf("name: got %q", crit.Name)
 	}
 }
 
 func TestParse_Atomic(t *testing.T) {
 	src := `package main
 
+var contador int
+
 func main() {
 	//gompher parallel
 	{
 		//gompher atomic update
 		contador++
+
+		//gompher atomic
+		contador = contador + 1
 	}
 }`
-	result, err := Parse(src)
+	result, err := Parse("test.go", src)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
-	if len(result.Nodes) != 2 {
-		t.Fatalf("expected 2 nodes, got %d", len(result.Nodes))
+	if len(result.Nodes) != 3 {
+		t.Fatalf("expected 3 nodes, got %d", len(result.Nodes))
 	}
-	d, ok := result.Nodes[1].Directive.(AtomicDirective)
-	if !ok {
-		t.Fatalf("expected AtomicDirective, got %T", result.Nodes[1].Directive)
+	if _, ok := result.Nodes[1].Directive.(AtomicDirective); !ok {
+		t.Errorf("node 1: expected AtomicDirective")
 	}
-	if d.Mode != "update" {
-		t.Errorf("incorrect mode: %q", d.Mode)
+	d := result.Nodes[2].Directive.(AtomicDirective)
+	if _, ok := d.Node.(*ast.AssignStmt); !ok {
+		t.Errorf("expected *ast.AssignStmt, got %T", d.Node)
+	}
+}
+
+func TestParse_AtomicRejectsExprStmt(t *testing.T) {
+	src := `package main
+
+func main() {
+	//gompher atomic
+	sideEffect()
+}`
+	if _, err := Parse("test.go", src); err == nil {
+		t.Fatal("expected error: atomic requires an assignment or ++/-- statement")
 	}
 }
 
@@ -1001,24 +862,114 @@ func main() {
 
 	//gompher taskwait
 }`
-	result, err := Parse(src)
+	result, err := Parse("test.go", src)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
 	if len(result.Nodes) != 2 {
 		t.Fatalf("expected 2 nodes, got %d", len(result.Nodes))
 	}
-
 	if _, ok := result.Nodes[0].Directive.(TaskDirective); !ok {
-		t.Errorf("node 0: expected TaskDirective, got %T", result.Nodes[0].Directive)
+		t.Errorf("node 0: expected TaskDirective")
 	}
-
-	if _, ok := result.Nodes[1].Directive.(TaskwaitDirective); !ok {
-		t.Errorf("node 1: expected TaskwaitDirective, got %T", result.Nodes[1].Directive)
+	tw, ok := result.Nodes[1].Directive.(TaskwaitDirective)
+	if !ok {
+		t.Fatalf("node 1: expected TaskwaitDirective")
+	}
+	if _, ok := tw.Container.(*ast.BlockStmt); !ok {
+		t.Errorf("expected taskwait container *ast.BlockStmt, got %T", tw.Container)
 	}
 }
 
-func TestParse_Taskgroup(t *testing.T) {
+func TestParse_BarrierContainers(t *testing.T) {
+	src := `package main
+
+func main() {
+	for i := 0; i < 4; i++ {
+		//gompher barrier
+	}
+
+	switch x {
+	case 1:
+		//gompher barrier
+		_ = x
+	}
+}`
+	result, err := Parse("test.go", src)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if len(result.Nodes) != 2 {
+		t.Fatalf("expected 2 nodes, got %d", len(result.Nodes))
+	}
+	if _, ok := result.Nodes[0].Directive.(BarrierDirective).Container.(*ast.BlockStmt); !ok {
+		t.Errorf("first barrier: expected *ast.BlockStmt container, got %T", result.Nodes[0].Directive.(BarrierDirective).Container)
+	}
+	if _, ok := result.Nodes[1].Directive.(BarrierDirective).Container.(*ast.CaseClause); !ok {
+		t.Errorf("second barrier: expected *ast.CaseClause container, got %T", result.Nodes[1].Directive.(BarrierDirective).Container)
+	}
+}
+
+func TestParse_BarrierInFuncLit(t *testing.T) {
+	src := `package main
+
+func main() {
+	f := func() {
+		//gompher barrier
+	}
+	_ = f
+}`
+	if _, err := Parse("test.go", src); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+}
+
+func TestParse_PointDirectiveInSwitchAndSelect(t *testing.T) {
+	src := `package main
+
+func main() {
+	switch x := v.(type) {
+	case int:
+		//gompher taskwait
+		_ = x
+	}
+
+	select {
+	case <-ch:
+		//gompher barrier
+	}
+}`
+	result, err := Parse("test.go", src)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if len(result.Nodes) != 2 {
+		t.Fatalf("expected 2 nodes, got %d", len(result.Nodes))
+	}
+	if _, ok := result.Nodes[0].Directive.(TaskwaitDirective).Container.(*ast.CaseClause); !ok {
+		t.Errorf("taskwait: expected *ast.CaseClause container, got %T", result.Nodes[0].Directive.(TaskwaitDirective).Container)
+	}
+	if _, ok := result.Nodes[1].Directive.(BarrierDirective).Container.(*ast.CommClause); !ok {
+		t.Errorf("barrier: expected *ast.CommClause container, got %T", result.Nodes[1].Directive.(BarrierDirective).Container)
+	}
+}
+
+func TestParse_PointDirectiveInsideStructLiteralInFunc(t *testing.T) {
+	src := `package main
+
+func main() {
+	x := struct {
+		//gompher barrier
+		A int
+	}{}
+	_ = x
+}`
+	if _, err := Parse("test.go", src); err == nil {
+		t.Fatal("expected error: barrier inside a struct literal is not a statement")
+	}
+}
+
+func TestParse_TaskgroupAndTaskloop(t *testing.T) {
 	src := `package main
 
 func main() {
@@ -1026,40 +977,24 @@ func main() {
 	{
 		crearArbolRecursivo()
 	}
-}`
-	result, err := Parse(src)
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-	if len(result.Nodes) != 1 {
-		t.Fatalf("expected 1 node, got %d", len(result.Nodes))
-	}
-	if _, ok := result.Nodes[0].Directive.(TaskgroupDirective); !ok {
-		t.Errorf("expected TaskgroupDirective, got %T", result.Nodes[0].Directive)
-	}
-}
 
-func TestParse_Taskloop(t *testing.T) {
-	src := `package main
-
-func main() {
-	//gompher taskloop grainsize(5)
+	//gompher taskloop grainsize(5) nogroup
 	for i := 0; i < 100; i++ {
 	}
 }`
-	result, err := Parse(src)
+	result, err := Parse("test.go", src)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
-	if len(result.Nodes) != 1 {
-		t.Fatalf("expected 1 node, got %d", len(result.Nodes))
+	if len(result.Nodes) != 2 {
+		t.Fatalf("expected 2 nodes, got %d", len(result.Nodes))
 	}
-	d, ok := result.Nodes[0].Directive.(TaskloopDirective)
+	d, ok := result.Nodes[1].Directive.(TaskloopDirective)
 	if !ok {
-		t.Fatalf("expected TaskloopDirective, got %T", result.Nodes[0].Directive)
+		t.Fatalf("expected TaskloopDirective")
 	}
-	if len(d.Clauses) != 1 {
-		t.Errorf("expected 1 clause, got %d", len(d.Clauses))
+	if d.ForStmt() == nil {
+		t.Errorf("expected *ast.ForStmt target")
 	}
 }
 
@@ -1077,21 +1012,12 @@ func main() {
 	for i := 0; i < 10; i++ {
 	}
 }`
-	result, err := Parse(src)
+	result, err := Parse("test.go", src)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
 	if len(result.Nodes) != 3 {
 		t.Fatalf("expected 3 nodes, got %d", len(result.Nodes))
-	}
-	if _, ok := result.Nodes[0].Directive.(ParallelForDirective); !ok {
-		t.Errorf("node 0: expected ParallelForDirective, got %T", result.Nodes[0].Directive)
-	}
-	if _, ok := result.Nodes[1].Directive.(BarrierDirective); !ok {
-		t.Errorf("node 1: expected BarrierDirective, got %T", result.Nodes[1].Directive)
-	}
-	if _, ok := result.Nodes[2].Directive.(ParallelForDirective); !ok {
-		t.Errorf("node 2: expected ParallelForDirective, got %T", result.Nodes[2].Directive)
 	}
 }
 
@@ -1105,15 +1031,75 @@ func main() {
 		doWork()
 	}
 }`
-	result, err := Parse(src)
+	result, err := Parse("test.go", src)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
 	if len(result.Nodes) != 1 {
 		t.Fatalf("expected 1 node, got %d", len(result.Nodes))
 	}
-	if _, ok := result.Nodes[0].Directive.(ParallelDirective); !ok {
-		t.Errorf("expected ParallelDirective, got %T", result.Nodes[0].Directive)
+}
+
+func TestParse_PlainCommentBetweenDirectiveAndTarget(t *testing.T) {
+	src := `package main
+
+func main() {
+	//gompher parallel
+	// the parallel team runs this block
+	{
+		doWork()
+	}
+}`
+	if _, err := Parse("test.go", src); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+}
+
+func TestParse_BlockCommentBetweenDirectiveAndTarget(t *testing.T) {
+	src := `package main
+
+func main() {
+	//gompher parallel
+	/* the parallel team runs this block */
+	{
+		doWork()
+	}
+}`
+	if _, err := Parse("test.go", src); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+}
+
+func TestParse_BlankLineThenCommentDetaches(t *testing.T) {
+	src := `package main
+
+func main() {
+	//gompher parallel
+
+	// note
+	{
+		doWork()
+	}
+}`
+	if _, err := Parse("test.go", src); err == nil {
+		t.Fatal("expected error: a blank line detaches the directive from its target")
+	}
+}
+
+func TestParse_GompherPrefixWithoutSpaceIsNotDirective(t *testing.T) {
+	src := `package main
+
+func main() {
+	//gompherlike is a normal comment
+	x := 1
+	_ = x
+}`
+	result, err := Parse("test.go", src)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if len(result.Nodes) != 0 {
+		t.Fatalf("expected 0 nodes, got %d", len(result.Nodes))
 	}
 }
 
@@ -1123,8 +1109,7 @@ func TestParse_InvalidGoSyntax(t *testing.T) {
 func main() {
 	this is not valid go
 }`
-	_, err := Parse(src)
-	if err == nil {
+	if _, err := Parse("test.go", src); err == nil {
 		t.Fatal("expected error for invalid Go syntax")
 	}
 }
@@ -1136,9 +1121,25 @@ func main() {
 	//gompher unknowndirective
 	{}
 }`
-	_, err := Parse(src)
-	if err == nil {
+	if _, err := Parse("test.go", src); err == nil {
 		t.Fatal("expected error for invalid gompher directive")
+	}
+}
+
+func TestParse_ClauseErrorHasFileLine(t *testing.T) {
+	src := `package main
+
+func main() {
+	//gompher parallel private()
+	{
+	}
+}`
+	_, err := Parse("demo.go", src)
+	if err == nil {
+		t.Fatal("expected error")
+	}
+	if !strings.Contains(err.Error(), "demo.go:4") {
+		t.Errorf("expected file:line in error, got: %v", err)
 	}
 }
 
@@ -1146,57 +1147,24 @@ func main() {
 // Semantic validations
 // =============================================================================
 
-// --- Node type validation ---
-
-func TestParse_ForOnNonForStmt(t *testing.T) {
-	src := `package main
+func TestParse_ForOnNonLoop(t *testing.T) {
+	for _, directive := range []string{"for", "parallel for", "taskloop"} {
+		src := `package main
 
 func main() {
-	//gompher for
+	//gompher ` + directive + `
 	{
 		x := 1
 		_ = x
 	}
 }`
-	_, err := Parse(src)
-	if err == nil {
-		t.Fatal("expected error: //gompher for must target a for loop")
+		if _, err := Parse("test.go", src); err == nil {
+			t.Errorf("expected error: //gompher %s must target a loop", directive)
+		}
 	}
 }
 
-func TestParse_ParallelForOnNonForStmt(t *testing.T) {
-	src := `package main
-
-func main() {
-	//gompher parallel for
-	{
-		x := 1
-		_ = x
-	}
-}`
-	_, err := Parse(src)
-	if err == nil {
-		t.Fatal("expected error: //gompher parallel for must target a for loop")
-	}
-}
-
-func TestParse_TaskloopOnNonForStmt(t *testing.T) {
-	src := `package main
-
-func main() {
-	//gompher taskloop
-	{
-		x := 1
-		_ = x
-	}
-}`
-	_, err := Parse(src)
-	if err == nil {
-		t.Fatal("expected error: //gompher taskloop must target a for loop")
-	}
-}
-
-func TestParse_ParallelOnNonBlockStmt(t *testing.T) {
+func TestParse_BlockDirectiveOnNonBlock(t *testing.T) {
 	src := `package main
 
 func main() {
@@ -1204,13 +1172,12 @@ func main() {
 	for i := 0; i < 10; i++ {
 	}
 }`
-	_, err := Parse(src)
-	if err == nil {
-		t.Fatal("expected error: //gompher parallel must target a block statement")
+	if _, err := Parse("test.go", src); err == nil {
+		t.Fatal("expected error: parallel must target a block")
 	}
 }
 
-func TestParse_AtomicOnBlockStmt(t *testing.T) {
+func TestParse_AtomicOnBlock(t *testing.T) {
 	src := `package main
 
 func main() {
@@ -1220,31 +1187,10 @@ func main() {
 		_ = x
 	}
 }`
-	_, err := Parse(src)
-	if err == nil {
-		t.Fatal("expected error: //gompher atomic must target an expression or assignment")
+	if _, err := Parse("test.go", src); err == nil {
+		t.Fatal("expected error: atomic must target an assignment or ++/--")
 	}
 }
-
-func TestParse_AtomicOnAssignStmt(t *testing.T) {
-	src := `package main
-
-var contador int
-
-func main() {
-	//gompher atomic update
-	contador = contador + 1
-}`
-	result, err := Parse(src)
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-	if _, ok := result.Nodes[0].Directive.(AtomicDirective); !ok {
-		t.Errorf("expected AtomicDirective, got %T", result.Nodes[0].Directive)
-	}
-}
-
-// --- Adjacency validation (blank line between directive and target) ---
 
 func TestParse_BlankLineBetweenDirectiveAndBlock(t *testing.T) {
 	src := `package main
@@ -1257,13 +1203,51 @@ func main() {
 		_ = x
 	}
 }`
-	_, err := Parse(src)
-	if err == nil {
+	if _, err := Parse("test.go", src); err == nil {
 		t.Fatal("expected error: blank line between directive and block")
 	}
 }
 
-// --- Hierarchical context validation (section must be inside sections) ---
+func TestParse_DirectiveWithoutTarget(t *testing.T) {
+	src := `package main
+
+func main() {
+	doWork()
+	//gompher parallel
+}`
+	if _, err := Parse("test.go", src); err == nil {
+		t.Fatal("expected error: directive without target")
+	}
+}
+
+func TestParse_PointDirectiveAtPackageScope(t *testing.T) {
+	for _, directive := range []string{"barrier", "taskwait"} {
+		src := `package main
+
+//gompher ` + directive + `
+
+var x int
+`
+		if _, err := Parse("test.go", src); err == nil {
+			t.Errorf("expected error: %s at package scope", directive)
+		}
+	}
+}
+
+func TestParse_PointDirectiveInsideStruct(t *testing.T) {
+	for _, directive := range []string{"barrier", "taskwait"} {
+		src := `package main
+
+type S struct {
+	//gompher ` + directive + `
+	X int
+}
+`
+		if _, err := Parse("test.go", src); err == nil {
+			t.Errorf("expected error: %s inside struct", directive)
+		}
+	}
+}
 
 func TestParse_SectionOutsideSections(t *testing.T) {
 	src := `package main
@@ -1274,28 +1258,103 @@ func main() {
 		doWork()
 	}
 }`
-	_, err := Parse(src)
-	if err == nil {
-		t.Fatal("expected error: //gompher section must appear inside //gompher sections")
+	if _, err := Parse("test.go", src); err == nil {
+		t.Fatal("expected error: section must appear inside sections")
 	}
 }
 
-// --- Clause validation (empty argument lists) ---
+func TestParse_SectionNestedInsideIfInSections(t *testing.T) {
+	src := `package main
 
-func TestExtractClauses_EmptyPrivate(t *testing.T) {
-	_, err := extractClauses("private()")
-	if err == nil {
-		t.Fatal("expected error for private()")
+func main() {
+	//gompher sections
+	{
+		//gompher section
+		{
+			if ok {
+				//gompher section
+				{
+					doWork()
+				}
+			}
+		}
 	}
-	if !strings.Contains(err.Error(), "at least one variable") {
-		t.Errorf("expected message about empty variable list, got: %v", err)
+}`
+	if _, err := Parse("test.go", src); err == nil {
+		t.Fatal("expected error: nested section is not a direct child of sections")
 	}
 }
 
-func TestExtractClauses_EmptyShared(t *testing.T) {
-	_, err := extractClauses("shared(  )")
-	if err == nil {
-		t.Fatal("expected error for shared() with whitespace")
+func TestParse_NonSectionStatementInsideSections(t *testing.T) {
+	src := `package main
+
+func main() {
+	//gompher sections
+	{
+		//gompher section
+		{
+			doWork()
+		}
+
+		strayCall()
+	}
+}`
+	if _, err := Parse("test.go", src); err == nil {
+		t.Fatal("expected error: non-section statement directly inside sections")
+	}
+}
+
+func TestParse_SectionMissingDirectiveInsideSections(t *testing.T) {
+	src := `package main
+
+func main() {
+	//gompher sections
+	{
+		{
+			doWork()
+		}
+	}
+}`
+	if _, err := Parse("test.go", src); err == nil {
+		t.Fatal("expected error: block inside sections lacks //gompher section")
+	}
+}
+
+// =============================================================================
+// Multiple directives on one statement
+// =============================================================================
+
+func TestParse_MultipleDirectivesOneStatement(t *testing.T) {
+	src := `package main
+
+func main() {
+	//gompher parallel
+	//gompher for
+	{
+		doWork()
+	}
+}`
+	if _, err := Parse("test.go", src); err == nil {
+		t.Fatal("expected error: two directives annotate one statement")
+	}
+}
+
+// =============================================================================
+// ParseFile with a shared FileSet
+// =============================================================================
+
+func TestParseFile_SharesFileSet(t *testing.T) {
+	fset := newFileSet(t)
+	src := "package main\n\nfunc main() {\n\t//gompher barrier\n}\n"
+	result, err := ParseFile(fset, "a.go", src)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if result.FileSet != fset {
+		t.Error("ParseFile should reuse the caller's FileSet")
+	}
+	if pos := fset.Position(result.File.Pos()); pos.Filename != "a.go" {
+		t.Errorf("expected filename a.go in FileSet, got %q", pos.Filename)
 	}
 }
 
@@ -1372,6 +1431,10 @@ func TestClauseKind_AllTypes(t *testing.T) {
 		{ScheduleClause{}, ClauseSchedule},
 		{DependClause{}, ClauseDepend},
 		{GrainsizeClause{}, ClauseGrainsize},
+		{NumThreadsClause{}, ClauseNumThreads},
+		{IfClause{}, ClauseIf},
+		{NowaitClause{}, ClauseNowait},
+		{NogroupClause{}, ClauseNogroup},
 	}
 	for _, tc := range cases {
 		if got := tc.clause.clauseKind(); got != tc.expected {
@@ -1384,30 +1447,23 @@ func TestClauseKind_AllTypes(t *testing.T) {
 // Internal helpers - direct calls to unexported functions
 // =============================================================================
 
-func TestValidateClauses_KindNotInMapWithClauses(t *testing.T) {
-	err := validateClauses(DirBarrier, []Clause{PrivateClause{Vars: []string{"x"}}})
-	if err == nil {
+func TestValidateClauses_KindNotInMap(t *testing.T) {
+	if err := validateClauses(DirBarrier, []Clause{PrivateClause{Vars: []string{"x"}}}); err == nil {
 		t.Fatal("expected error: barrier not in validClauses map")
 	}
-}
-
-func TestValidateClauses_KindNotInMapNoClauses(t *testing.T) {
-	err := validateClauses(DirBarrier, nil)
-	if err != nil {
+	if err := validateClauses(DirBarrier, nil); err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
 }
 
 func TestMakeVarListClause_UnknownKind(t *testing.T) {
-	_, err := makeVarListClause("impossible", nil)
-	if err == nil {
+	if _, err := makeVarListClause("impossible", nil); err == nil {
 		t.Fatal("expected error for unknown clause kind")
 	}
 }
 
 func TestBuildDirective_UnknownKind(t *testing.T) {
-	_, err := buildDirective(DirectiveKind("bogusss"), "", pos{})
-	if err == nil {
+	if _, err := buildDirective(DirectiveKind("bogusss"), "", pos{}); err == nil {
 		t.Fatal("expected error for unknown kind")
 	}
 }

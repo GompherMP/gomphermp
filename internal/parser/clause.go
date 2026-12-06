@@ -1,6 +1,8 @@
 package parser
 
-// ClauseKind identifies the type of a data-sharing clause.
+import "go/ast"
+
+// ClauseKind identifies the type of an OpenMP clause.
 type ClauseKind string
 
 const (
@@ -12,6 +14,10 @@ const (
 	ClauseSchedule     ClauseKind = "schedule"
 	ClauseDepend       ClauseKind = "depend"
 	ClauseGrainsize    ClauseKind = "grainsize"
+	ClauseNumThreads   ClauseKind = "num_threads"
+	ClauseIf           ClauseKind = "if"
+	ClauseNowait       ClauseKind = "nowait"
+	ClauseNogroup      ClauseKind = "nogroup"
 )
 
 // The unexported method clauseKind() follows the same pattern as go/ast.
@@ -50,6 +56,7 @@ func (c SharedClause) clauseKind() ClauseKind { return ClauseShared }
 // ReductionClause represents reduction(op:x, y).
 // Creates private copies initialized to the operator's neutral value,
 // then combines them into the original variable at the end.
+// Operator is one of: +, -, *, &, |, ^, &&, ||, max, min.
 type ReductionClause struct {
 	Operator string
 	Vars     []string
@@ -58,26 +65,64 @@ type ReductionClause struct {
 func (c ReductionClause) clauseKind() ClauseKind { return ClauseReduction }
 
 // ScheduleClause represents schedule(kind) or schedule(kind, chunk_size).
-// Controls how loop iterations are divided and assigned to goroutines.
+// Kind is one of "static", "dynamic" or "guided". ChunkSize holds the raw
+// source text of the optional chunk expression (empty when omitted) and
+// ChunkExpr its parsed form, so the transformer never has to re-parse it.
 type ScheduleClause struct {
-	Kind  string // "static" | "dynamic"
-	Chunk string // chunk size or empty for default
+	Kind      string
+	ChunkSize string
+	ChunkExpr ast.Expr
 }
 
 func (c ScheduleClause) clauseKind() ClauseKind { return ClauseSchedule }
 
-// DependClause represents depend(type:x, y).
-// Used with task directives to declare data dependencies between tasks,
-// controlling the order in which tasks are allowed to execute.
+// DependClause represents depend(type: x, y).
+// Type is one of "in", "out" or "inout". Vars holds the raw source text of
+// each dependency expression, while Exprs holds the same items parsed into
+// real Go AST expressions (x, a[i], s.field, *p, ...).
 type DependClause struct {
-	DepType string   // "in" | "out" | "inout"
-	Vars    []string // variable names, e.g. ["x", "buffer"]
+	Type  string
+	Vars  []string
+	Exprs []ast.Expr
 }
 
 func (c DependClause) clauseKind() ClauseKind { return ClauseDepend }
 
 // GrainsizeClause represents grainsize(n).
-// Used with taskloop to control how many iterations are bundled into each task.
-type GrainsizeClause struct{ Size string }
+// Size holds the raw source text and Expr the parsed expression.
+type GrainsizeClause struct {
+	Size string
+	Expr ast.Expr
+}
 
 func (c GrainsizeClause) clauseKind() ClauseKind { return ClauseGrainsize }
+
+// NumThreadsClause represents num_threads(n).
+// Raw holds the raw source text and Expr the parsed expression.
+type NumThreadsClause struct {
+	Raw  string
+	Expr ast.Expr
+}
+
+func (c NumThreadsClause) clauseKind() ClauseKind { return ClauseNumThreads }
+
+// IfClause represents if(condition).
+// Raw holds the raw source text and Expr the parsed expression.
+type IfClause struct {
+	Raw  string
+	Expr ast.Expr
+}
+
+func (c IfClause) clauseKind() ClauseKind { return ClauseIf }
+
+// NowaitClause represents nowait.
+// Suppresses the implicit barrier at the end of a worksharing construct.
+type NowaitClause struct{}
+
+func (c NowaitClause) clauseKind() ClauseKind { return ClauseNowait }
+
+// NogroupClause represents nogroup.
+// Suppresses the implicit taskgroup at the end of a taskloop construct.
+type NogroupClause struct{}
+
+func (c NogroupClause) clauseKind() ClauseKind { return ClauseNogroup }

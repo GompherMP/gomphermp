@@ -1,116 +1,154 @@
 package runtime
 
 import (
-	"runtime"
+	goruntime "runtime"
 	"sync"
+	"sync/atomic"
 )
 
-// job represents a single unit of work submitted to the worker pool.
-// The worker that picks the job registers itself in "team" before executing
-// "body", so team-aware primitives like Barrier() can resolve the right
-// synchronization context.
-type job struct {
-	body     func(int)
-	threadID int
-	team     *teamContext
-	done     *sync.WaitGroup
+// poolJob is a single parallel-region worker assignment.
+type poolJob struct {
+	team *Team
+	tid  int
+	body func(*Thread)
+	wg   *sync.WaitGroup
 }
 
-// pool is the persistent goroutine pool that backs every work-distribution
-// primitive in the runtime. A fixed number of goroutines (one per worker)
-// stay alive for the lifetime of the pool, consuming jobs from a shared
-// channel. Reusing these workers across parallel regions avoids the
-// creation/destruction overhead of spawning fresh goroutines on every call.
+// poolWorker is a reusable goroutine. The channel is buffered with capacity 1
+// and is never closed: a resized pool signals an idle worker to exit by sending
+// a nil job instead. Closing a channel that a concurrent Parallel might still
+// send on is the classic use-after-close panic this design avoids.
+type poolWorker struct {
+	ch chan *poolJob
+}
+
+// pool is an elastic idle-worker pool. It has no fixed job channel: callers
+// pop a warm worker off the idle stack, and if none is available they simply
+// spawn a fresh goroutine. That is what makes concurrent Parallel calls
+// deadlock-free - a Parallel never waits for a worker that another region is
+// holding.
 type pool struct {
-	jobs chan job
-	size int
+	mu     sync.Mutex
+	idle   []*poolWorker
+	target atomic.Int64
+	alive  atomic.Int64 // goroutines owned by this pool (idle + running)
 }
 
-var (
-	// poolMu guards swaps of the "current" pointer when SetPoolSize is called.
-	poolMu sync.RWMutex
+var defaultPool = newPool()
 
-	// current is the active pool.
-	current *pool
-)
-
-// init creates the worker pool at package load time with a size matching
-// runtime.GOMAXPROCS(0). This guarantees the pool is ready before any caller
-// (including the first invocation from main) requests parallel work.
-func init() {
-	current = newPool(runtime.GOMAXPROCS(0))
-}
-
-// newPool allocates a pool with the requested number of workers and launches
-// them. Sizes less than or equal to zero are clamped to one to keep the
-// runtime usable in degraded configurations.
-func newPool(size int) *pool {
-	if size <= 0 {
-		size = 1
-	}
-	p := &pool{
-		jobs: make(chan job, size*4),
-		size: size,
-	}
-	for w := 0; w < size; w++ {
-		go poolWorker(p)
-	}
+// newPool creates an empty pool whose target size defaults to GOMAXPROCS.
+func newPool() *pool {
+	p := &pool{}
+	p.target.Store(int64(normalizedPoolSize(goruntime.GOMAXPROCS(0))))
 	return p
 }
 
-// poolWorker is the long-lived goroutine that consumes jobs from the pool's
-// channel. It exits cleanly when the channel is closed (which happens during
-// SetPoolSize) so resized pools do not leak goroutines.
-func poolWorker(p *pool) {
-	for j := range p.jobs {
-		if j.team != nil {
-			registerInTeam(j.team)
-		}
-		j.body(j.threadID)
-		if j.team != nil {
-			unregisterFromTeam()
-		}
-		j.done.Done()
-	}
-}
-
-// submit enqueues a job for execution by one of the pool workers. Blocks if
-// the channel buffer is full (which is bounded by 4 * pool size).
-func (p *pool) submit(j job) {
-	p.jobs <- j
-}
-
-// getPool returns the active pool atomically with respect to SetPoolSize.
-func getPool() *pool {
-	poolMu.RLock()
-	defer poolMu.RUnlock()
-	return current
-}
-
-// PoolSize returns the size of the active worker pool. By default this matches
-// runtime.GOMAXPROCS(0), but it can be reconfigured via SetPoolSize.
-func PoolSize() int {
-	return getPool().size
-}
-
-// CurrentTeamSize returns the size of the team to which the calling goroutine
-// belongs.
-func CurrentTeamSize() int {
-	team := getCurrentTeam()
-	if team == nil {
+func normalizedPoolSize(n int) int {
+	if n < 1 {
 		return 1
 	}
-	return team.size
+	return n
 }
 
-// SetPoolSize replaces the active pool with a new one of the requested size.
-// In production, prefer setting GOMAXPROCS before the program starts to control
-// the initial pool size.
+// PoolSize returns the configured maximum number of pool workers. It is safe
+// to call concurrently with both Parallel and SetPoolSize.
+func PoolSize() int {
+	return int(defaultPool.target.Load())
+}
+
+// SetPoolSize changes the pool's target size. Values below one are clamped to
+// one. Existing workers above the new target are woken and exit cleanly; new
+// work spawns workers on demand. The function never closes a channel and is
+// safe to call while Parallel regions are running.
 func SetPoolSize(n int) {
-	poolMu.Lock()
-	defer poolMu.Unlock()
-	if current != nil {
-		close(current.jobs)
+	n = normalizedPoolSize(n)
+	p := defaultPool
+	p.target.Store(int64(n))
+
+	p.mu.Lock()
+	for len(p.idle) > n {
+		last := len(p.idle) - 1
+		w := p.idle[last]
+		p.idle = p.idle[:last]
+		// An idle worker's channel is empty, so this buffered send never
+		// blocks. The worker observes nil and returns.
+		select {
+		case w.ch <- nil:
+		default:
+			// The worker is between release and receive; it will observe the
+			// reduced target on its own and exit. Nothing to do.
+		}
 	}
-	current = newPool(n)
+	p.mu.Unlock()
+
+	taskScheduler.setTarget(n)
+}
+
+// acquire pops a warm worker from the idle stack without blocking. It returns
+// nil when the pool has no spare worker.
+func (p *pool) acquire() *poolWorker {
+	p.mu.Lock()
+	n := len(p.idle)
+	if n == 0 {
+		p.mu.Unlock()
+		return nil
+	}
+	w := p.idle[n-1]
+	p.idle[n-1] = nil
+	p.idle = p.idle[:n-1]
+	p.mu.Unlock()
+	return w
+}
+
+// release either returns w to the idle stack or reports false so the worker
+// exits. The target is read under the same mutex SetPoolSize uses, keeping the
+// idle stack and target consistent.
+func (p *pool) release(w *poolWorker) bool {
+	p.mu.Lock()
+	if int64(len(p.idle)) < p.target.Load() {
+		p.idle = append(p.idle, w)
+		p.mu.Unlock()
+		return true
+	}
+	p.mu.Unlock()
+	return false
+}
+
+// submit hands a job to a warm worker, or starts a new worker goroutine when
+// all warm workers are busy. It never blocks on a shared queue.
+func (p *pool) submit(j *poolJob) {
+	if w := p.acquire(); w != nil {
+		w.ch <- j
+		return
+	}
+	w := &poolWorker{ch: make(chan *poolJob, 1)}
+	p.alive.Add(1)
+	go p.serve(w)
+	w.ch <- j
+}
+
+// serve is the lifetime of one pool worker.
+func (p *pool) serve(w *poolWorker) {
+	defer p.alive.Add(-1)
+	for {
+		j := <-w.ch
+		if j == nil {
+			return
+		}
+		p.run(j)
+		if !p.release(w) {
+			return
+		}
+	}
+}
+
+// run executes a job. Every worker (including the caller-as-thread-0 path)
+// funnels through Team.worker so panic capture and WaitGroup accounting stay in
+// exactly one place.
+func (p *pool) run(j *poolJob) {
+	j.team.runWorker(&Thread{
+		team:     j.team,
+		id:       j.tid,
+		nthreads: j.team.size,
+	}, j.body, j.wg)
 }

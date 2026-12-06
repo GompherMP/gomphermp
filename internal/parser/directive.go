@@ -45,7 +45,7 @@ type pos struct {
 // ParallelDirective represents //gompher parallel.
 // It defines a parallel region, instantiating a team of goroutines to execute the block concurrently.
 type ParallelDirective struct {
-	Clauses []Clause // private, firstprivate, shared
+	Clauses []Clause
 	Node    ast.Node // *ast.BlockStmt
 	pos
 }
@@ -55,30 +55,56 @@ func (d ParallelDirective) line() int                    { return d.Line }
 
 // ForDirective represents //gompher for.
 // It distributes the iterations of a loop among the existing goroutines of the current team.
+// Target is either *ast.ForStmt or *ast.RangeStmt.
 type ForDirective struct {
-	Clauses []Clause // private, firstprivate, schedule
-	Node    ast.Node // *ast.ForStmt
+	Clauses []Clause
+	Target  ast.Stmt
 	pos
 }
 
 func (d ForDirective) directiveKind() DirectiveKind { return DirFor }
 func (d ForDirective) line() int                    { return d.Line }
 
+// ForStmt returns the attached *ast.ForStmt, or nil for a range loop.
+func (d ForDirective) ForStmt() *ast.ForStmt {
+	stmt, _ := d.Target.(*ast.ForStmt)
+	return stmt
+}
+
+// RangeStmt returns the attached *ast.RangeStmt, or nil for a 3-clause loop.
+func (d ForDirective) RangeStmt() *ast.RangeStmt {
+	stmt, _ := d.Target.(*ast.RangeStmt)
+	return stmt
+}
+
 // ParallelForDirective represents //gompher parallel for.
 // A combined construct that creates a parallel region and immediately distributes the loop iterations.
+// Target is either *ast.ForStmt or *ast.RangeStmt.
 type ParallelForDirective struct {
-	Clauses []Clause // private, firstprivate, lastprivate, shared, reduction, schedule
-	Node    ast.Node // *ast.ForStmt
+	Clauses []Clause
+	Target  ast.Stmt
 	pos
 }
 
 func (d ParallelForDirective) directiveKind() DirectiveKind { return DirParallelFor }
 func (d ParallelForDirective) line() int                    { return d.Line }
 
+// ForStmt returns the attached *ast.ForStmt, or nil for a range loop.
+func (d ParallelForDirective) ForStmt() *ast.ForStmt {
+	stmt, _ := d.Target.(*ast.ForStmt)
+	return stmt
+}
+
+// RangeStmt returns the attached *ast.RangeStmt, or nil for a 3-clause loop.
+func (d ParallelForDirective) RangeStmt() *ast.RangeStmt {
+	stmt, _ := d.Target.(*ast.RangeStmt)
+	return stmt
+}
+
 // SectionsDirective represents //gompher sections.
 // It defines a set of independent blocks of work to be dynamically distributed among the team.
 type SectionsDirective struct {
-	Clauses []Clause // private, firstprivate, lastprivate, reduction
+	Clauses []Clause
 	Node    ast.Node // *ast.BlockStmt
 	pos
 }
@@ -90,7 +116,7 @@ func (d SectionsDirective) line() int                    { return d.Line }
 // A combined construct that creates a parallel region and immediately
 // distributes the enclosed section blocks among the team.
 type ParallelSectionsDirective struct {
-	Clauses []Clause // private, firstprivate, lastprivate, reduction
+	Clauses []Clause
 	Node    ast.Node // *ast.BlockStmt
 	pos
 }
@@ -111,7 +137,7 @@ func (d SectionDirective) line() int                    { return d.Line }
 // SingleDirective represents //gompher single.
 // It ensures the associated block is executed by only one goroutine in the team (includes an implicit barrier).
 type SingleDirective struct {
-	Clauses []Clause // private, firstprivate
+	Clauses []Clause
 	Node    ast.Node // *ast.BlockStmt
 	pos
 }
@@ -143,8 +169,12 @@ func (d CriticalDirective) line() int                    { return d.Line }
 // BarrierDirective represents //gompher barrier.
 // It specifies an explicit synchronization point where all goroutines in the team must wait.
 type BarrierDirective struct {
+	// Container is the statement list the barrier lives in: one of
+	// *ast.BlockStmt, *ast.CaseClause or *ast.CommClause. It is never nil for
+	// a successfully parsed barrier, so the transformer can splice the runtime
+	// call at exactly the right place.
+	Container ast.Node
 	pos
-	// Node is always nil - barrier is a sync point with no associated code
 }
 
 func (d BarrierDirective) directiveKind() DirectiveKind { return DirBarrier }
@@ -154,7 +184,7 @@ func (d BarrierDirective) line() int                    { return d.Line }
 // It guarantees that a simple memory operation (read, write, or update) is executed atomically.
 type AtomicDirective struct {
 	Mode string   // "read" | "write" | "update", empty means update (default)
-	Node ast.Node // *ast.ExprStmt or *ast.AssignStmt
+	Node ast.Node // *ast.AssignStmt or *ast.IncDecStmt
 	pos
 }
 
@@ -164,7 +194,7 @@ func (d AtomicDirective) line() int                    { return d.Line }
 // TaskDirective represents //gompher task.
 // It defines an explicit, asynchronous unit of work to be processed by a task pool.
 type TaskDirective struct {
-	Clauses []Clause // private, firstprivate, depend
+	Clauses []Clause
 	Node    ast.Node // *ast.BlockStmt
 	pos
 }
@@ -175,8 +205,10 @@ func (d TaskDirective) line() int                    { return d.Line }
 // TaskwaitDirective represents //gompher taskwait.
 // It synchronizes the current task by pausing execution until all its direct child tasks finish.
 type TaskwaitDirective struct {
+	// Container is the statement list the taskwait lives in: one of
+	// *ast.BlockStmt, *ast.CaseClause or *ast.CommClause.
+	Container ast.Node
 	pos
-	// Node is always nil - taskwait is a sync point with no associated code
 }
 
 func (d TaskwaitDirective) directiveKind() DirectiveKind { return DirTaskwait }
@@ -194,11 +226,24 @@ func (d TaskgroupDirective) line() int                    { return d.Line }
 
 // TaskloopDirective represents //gompher taskloop.
 // It distributes loop iterations by generating an asynchronous task for each chunk of iterations.
+// Target is either *ast.ForStmt or *ast.RangeStmt.
 type TaskloopDirective struct {
-	Clauses []Clause // private, firstprivate, grainsize
-	Node    ast.Node // *ast.ForStmt
+	Clauses []Clause
+	Target  ast.Stmt
 	pos
 }
 
 func (d TaskloopDirective) directiveKind() DirectiveKind { return DirTaskloop }
 func (d TaskloopDirective) line() int                    { return d.Line }
+
+// ForStmt returns the attached *ast.ForStmt, or nil for a range loop.
+func (d TaskloopDirective) ForStmt() *ast.ForStmt {
+	stmt, _ := d.Target.(*ast.ForStmt)
+	return stmt
+}
+
+// RangeStmt returns the attached *ast.RangeStmt, or nil for a 3-clause loop.
+func (d TaskloopDirective) RangeStmt() *ast.RangeStmt {
+	stmt, _ := d.Target.(*ast.RangeStmt)
+	return stmt
+}

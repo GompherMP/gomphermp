@@ -22,13 +22,24 @@ type ParseResult struct {
 	Nodes   []AnnotatedNode
 }
 
-// Parse is the main entry point for the compiler frontend.
+// Parse is a convenience wrapper around ParseFile that allocates its own
+// FileSet. The filename is only used for error messages.
+func Parse(filename string, src any) (*ParseResult, error) {
+	return ParseFile(token.NewFileSet(), filename, src)
+}
+
+// ParseFile parses src using the caller-supplied FileSet. Sharing a single
+// FileSet across the files of one package keeps every token.Pos comparable,
+// which multi-file package compilation relies on.
+//
 // It reads raw Go source code, builds the native Abstract Syntax Tree,
 // and extracts all valid //gompher directives anchored to their executable blocks.
-func Parse(src string) (*ParseResult, error) {
-	fset := token.NewFileSet()
+func ParseFile(fset *token.FileSet, filename string, src any) (*ParseResult, error) {
+	if fset == nil {
+		return nil, fmt.Errorf("parser: nil FileSet")
+	}
 
-	file, err := parser.ParseFile(fset, "", src, parser.ParseComments)
+	file, err := parser.ParseFile(fset, filename, src, parser.ParseComments)
 	if err != nil {
 		return nil, fmt.Errorf("Go syntax error: %w", err)
 	}
@@ -45,115 +56,76 @@ func Parse(src string) (*ParseResult, error) {
 	}, nil
 }
 
-// setNode injects the target Go AST node into the concrete directive struct.
-// Because Directive is an interface holding value types, a type switch is
-// required to return a modified copy of the underlying struct.
-func setNode(dir Directive, node ast.Node) Directive {
-	switch d := dir.(type) {
-	case ParallelDirective:
-		d.Node = node
-		return d
-	case ForDirective:
-		d.Node = node
-		return d
-	case ParallelForDirective:
-		d.Node = node
-		return d
-	case ParallelSectionsDirective:
-		d.Node = node
-		return d
-	case SectionsDirective:
-		d.Node = node
-		return d
-	case SectionDirective:
-		d.Node = node
-		return d
-	case SingleDirective:
-		d.Node = node
-		return d
-	case MasterDirective:
-		d.Node = node
-		return d
-	case CriticalDirective:
-		d.Node = node
-		return d
-	case AtomicDirective:
-		d.Node = node
-		return d
-	case TaskDirective:
-		d.Node = node
-		return d
-	case TaskgroupDirective:
-		d.Node = node
-		return d
-	case TaskloopDirective:
-		d.Node = node
-		return d
-	default:
-		return dir // BarrierDirective, TaskwaitDirective (no node required)
-	}
+// targetEntry records one candidate statement a directive may annotate.
+type targetEntry struct {
+	stmt ast.Stmt
+	line int
 }
 
-// getDirectiveLine extracts the source line number from any directive.
-// Used primarily to preserve the top-to-bottom execution order.
-func getDirectiveLine(dir Directive) int {
-	return dir.line()
+// containerEntry records one statement-list container (block or switch clause)
+// in which a point directive may live.
+type containerEntry struct {
+	node     ast.Node
+	open     token.Pos
+	close    token.Pos
+	inFunc   bool
+	children []span
+}
+
+// span is a half-open source region occupied by a direct child of a container.
+type span struct {
+	open  token.Pos
+	close token.Pos
 }
 
 // extractAnnotatedNodes maps //gompher directives to their corresponding Go AST nodes.
-// It leverages go/ast.CommentMap to natively and accurately bind comments to executable
-// statements, replacing the need for manual line-lookback heuristics.
+// It scans the file's comment groups in source order, attaches each directive to
+// the statement that textually follows it, and validates the whole file.
 func extractAnnotatedNodes(fset *token.FileSet, file *ast.File) ([]AnnotatedNode, error) {
-	// CommentMap associates each ast.Node with the comments that physically precede it.
-	cmap := ast.NewCommentMap(fset, file, file.Comments)
+	targets := collectTargets(fset, file)
+	funcRanges := collectFuncRanges(file)
+	containers := collectContainers(file, funcRanges)
 
 	var result []AnnotatedNode
-	var firstErr error
 
-	// Walk the AST looking for nodes that have GompherMP comments mapped to them.
-	ast.Inspect(file, func(n ast.Node) bool {
-		if n == nil || firstErr != nil {
-			return false
+	for _, group := range file.Comments {
+		directives := directiveComments(group)
+		if len(directives) == 0 {
+			continue
+		}
+		if len(directives) > 1 {
+			return nil, fmt.Errorf("%s: multiple //gompher directives annotate the same statement", formatPos(fset, directives[0].Pos()))
 		}
 
-		for _, cg := range cmap[n] {
-			for _, c := range cg.List {
-				if !isGompherComment(c.Text) {
-					continue
-				}
+		comment := directives[0]
+		directive, err := parseGompherComment(fset, comment)
+		if err != nil {
+			return nil, err
+		}
 
-				directive, err := parseGompherComment(fset, c)
-				if err != nil {
-					firstErr = err
-					return false
-				}
-
-				if directiveRequiresNode(directive) {
-					commentLine := fset.Position(c.Pos()).Line
-					nodeLine := fset.Position(n.Pos()).Line
-					if nodeLine-commentLine != 1 {
-						firstErr = fmt.Errorf("line %d: directive %q must be immediately before its target (gap: %d lines)", commentLine, directive.directiveKind(), nodeLine-commentLine)
-						return false
-					}
-					if err := validateNodeType(directive, n); err != nil {
-						firstErr = fmt.Errorf("line %d: %w", commentLine, err)
-						return false
-					}
-				}
-
-				result = append(result, AnnotatedNode{
-					Directive: setNode(directive, n),
-				})
+		kind := directive.directiveKind()
+		if isPointDirective(kind) {
+			container, err := findContainer(containers, fset, comment)
+			if err != nil {
+				return nil, err
+			}
+			directive = setContainer(directive, container)
+		} else {
+			endLine := fset.Position(group.End()).Line
+			target, err := nextTarget(fset, targets, file.Comments, comment, endLine)
+			if err != nil {
+				return nil, err
+			}
+			directive, err = setTarget(fset, directive, target)
+			if err != nil {
+				return nil, err
 			}
 		}
-		return true
-	})
 
-	if firstErr != nil {
-		return nil, firstErr
+		result = append(result, AnnotatedNode{Directive: directive})
 	}
 
-	if err := validateSectionContext(result); err != nil {
+	if err := validateSectionContext(fset, result); err != nil {
 		return nil, err
 	}
 
@@ -165,76 +137,422 @@ func extractAnnotatedNodes(fset *token.FileSet, file *ast.File) ([]AnnotatedNode
 	return result, nil
 }
 
-// directiveRequiresNode returns false for directives that are pure synchronization points
-// (barrier, taskwait) and have no associated executable block.
-func directiveRequiresNode(dir Directive) bool {
-	switch dir.directiveKind() {
-	case DirBarrier, DirTaskwait:
-		return false
+// directiveComments returns the //gompher comments inside a group, if any.
+func directiveComments(group *ast.CommentGroup) []*ast.Comment {
+	var out []*ast.Comment
+	for _, c := range group.List {
+		if isGompherComment(c.Text) {
+			out = append(out, c)
+		}
 	}
-	return true
+	return out
 }
 
-// validateNodeType enforces that each directive is attached to the correct Go AST node kind.
-// This catches user errors like //gompher for placed over a non-loop statement before the
-// transformer attempts a type assertion that would otherwise panic at runtime.
-func validateNodeType(dir Directive, node ast.Node) error {
-	switch dir.directiveKind() {
-	case DirFor, DirParallelFor, DirTaskloop:
-		if _, ok := node.(*ast.ForStmt); !ok {
-			return fmt.Errorf("directive %q requires a for loop, got %T", dir.directiveKind(), node)
-		}
-	case DirAtomic:
-		switch node.(type) {
-		case *ast.ExprStmt, *ast.AssignStmt, *ast.IncDecStmt:
-			// valid
-		default:
-			return fmt.Errorf("directive %q requires an expression or assignment statement, got %T", dir.directiveKind(), node)
-		}
-	case DirParallel, DirSections, DirParallelSections, DirSection, DirSingle, DirMaster, DirCritical, DirTask, DirTaskgroup:
-		if _, ok := node.(*ast.BlockStmt); !ok {
-			return fmt.Errorf("directive %q requires a block statement, got %T", dir.directiveKind(), node)
-		}
-	}
-	return nil
-}
-
-// validateSectionContext enforces that every //gompher section directive lives inside a
-// //gompher sections directive's block. It uses source position containment to check membership.
-func validateSectionContext(result []AnnotatedNode) error {
-	var sectionsNodes []ast.Node
-	for _, n := range result {
-		switch d := n.Directive.(type) {
-		case SectionsDirective:
-			sectionsNodes = append(sectionsNodes, d.Node)
-		case ParallelSectionsDirective:
-			sectionsNodes = append(sectionsNodes, d.Node)
-		}
-	}
-
-	for _, n := range result {
-		d, ok := n.Directive.(SectionDirective)
+// collectTargets gathers every statement in the file, sorted by position.
+func collectTargets(fset *token.FileSet, file *ast.File) []targetEntry {
+	var targets []targetEntry
+	ast.Inspect(file, func(n ast.Node) bool {
+		stmt, ok := n.(ast.Stmt)
 		if !ok {
+			return true
+		}
+		targets = append(targets, targetEntry{
+			stmt: stmt,
+			line: fset.Position(stmt.Pos()).Line,
+		})
+		return true
+	})
+	sort.Slice(targets, func(i, j int) bool {
+		return targets[i].stmt.Pos() < targets[j].stmt.Pos()
+	})
+	return targets
+}
+
+// collectFuncRanges records the brace span of every function body (declarations
+// and literals) so point directives can be checked for function context.
+func collectFuncRanges(file *ast.File) []containerEntry {
+	var ranges []containerEntry
+	ast.Inspect(file, func(n ast.Node) bool {
+		switch fn := n.(type) {
+		case *ast.FuncDecl:
+			if fn.Body != nil {
+				ranges = append(ranges, containerEntry{open: fn.Body.Lbrace, close: fn.Body.Rbrace})
+			}
+		case *ast.FuncLit:
+			if fn.Body != nil {
+				ranges = append(ranges, containerEntry{open: fn.Body.Lbrace, close: fn.Body.Rbrace})
+			}
+		}
+		return true
+	})
+	return ranges
+}
+
+// collectContainers gathers every statement-list container: block statements and
+// the individual clauses of switch/type-switch/select statements.
+func collectContainers(file *ast.File, funcRanges []containerEntry) []containerEntry {
+	var containers []containerEntry
+
+	add := func(node ast.Node, open, close token.Pos, children []ast.Stmt) {
+		entry := containerEntry{
+			node:   node,
+			open:   open,
+			close:  close,
+			inFunc: withinAny(open, funcRanges),
+		}
+		for _, child := range children {
+			entry.children = append(entry.children, span{open: child.Pos(), close: child.End()})
+		}
+		containers = append(containers, entry)
+	}
+
+	addClauses := func(body *ast.BlockStmt) {
+		if body == nil {
+			return
+		}
+		for _, stmt := range body.List {
+			switch cl := stmt.(type) {
+			case *ast.CaseClause:
+				add(cl, cl.Colon, body.Rbrace, cl.Body)
+			case *ast.CommClause:
+				add(cl, cl.Colon, body.Rbrace, cl.Body)
+			}
+		}
+	}
+
+	ast.Inspect(file, func(n ast.Node) bool {
+		switch node := n.(type) {
+		case *ast.BlockStmt:
+			add(node, node.Lbrace, node.Rbrace, node.List)
+		case *ast.SwitchStmt:
+			addClauses(node.Body)
+		case *ast.TypeSwitchStmt:
+			addClauses(node.Body)
+		case *ast.SelectStmt:
+			addClauses(node.Body)
+		}
+		return true
+	})
+	return containers
+}
+
+// withinAny reports whether p falls inside one of the recorded ranges.
+func withinAny(p token.Pos, ranges []containerEntry) bool {
+	for _, r := range ranges {
+		if p >= r.open && p <= r.close {
+			return true
+		}
+	}
+	return false
+}
+
+// findContainer returns the innermost statement-list container in which the
+// directive comment sits directly, validating that it is inside a function body.
+// A comment inside a struct literal or a nested expression is not a direct
+// member of the surrounding block, so such placement is rejected.
+func findContainer(containers []containerEntry, fset *token.FileSet, c *ast.Comment) (ast.Node, error) {
+	where := formatPos(fset, c.Pos())
+
+	var best *containerEntry
+	for i := range containers {
+		ce := &containers[i]
+		if !(ce.open < c.Pos() && c.Pos() < ce.close) {
 			continue
 		}
+		// The comment must not be inside one of this container's direct children.
+		if withinSpans(c.Pos(), ce.children) {
+			continue
+		}
+		if best == nil || ce.open > best.open {
+			best = ce
+		}
+	}
 
-		inside := false
-		for _, s := range sectionsNodes {
-			if d.Node.Pos() >= s.Pos() && d.Node.End() <= s.End() {
-				inside = true
+	if best == nil {
+		return nil, fmt.Errorf("%s: directive must appear inside a function body", where)
+	}
+	if !best.inFunc {
+		return nil, fmt.Errorf("%s: directive must appear inside a function body", where)
+	}
+	return best.node, nil
+}
+
+// withinSpans reports whether p falls inside any of the given spans.
+func withinSpans(p token.Pos, spans []span) bool {
+	for _, s := range spans {
+		if p >= s.open && p <= s.close {
+			return true
+		}
+	}
+	return false
+}
+
+// nextTarget returns the statement a node-directive annotates and enforces
+// adjacency. Plain comment lines between the directive and its target are
+// skipped (they are explanatory, never separators); a blank line detaches the
+// directive and is rejected with a clear error.
+func nextTarget(fset *token.FileSet, targets []targetEntry, groups []*ast.CommentGroup, directive *ast.Comment, endLine int) (ast.Stmt, error) {
+	where := formatPos(fset, directive.Pos())
+	name := directiveName(directive)
+
+	allowed := endLine
+	for _, group := range groups {
+		startLine := fset.Position(group.Pos()).Line
+		if startLine <= allowed {
+			continue
+		}
+		if startLine != allowed+1 {
+			break // a blank line separates the directive from what follows
+		}
+		// The group directly follows the allowed line; only plain comments may
+		// be bridged. Another //gompher line here is a different directive.
+		hasDirective := false
+		for _, c := range group.List {
+			if isGompherComment(c.Text) {
+				hasDirective = true
 				break
 			}
 		}
-		if !inside {
-			return fmt.Errorf("line %d: directive %q must appear inside a //gompher sections block", d.Line, DirSection)
+		if hasDirective {
+			break
+		}
+		allowed = fset.Position(group.End()).Line
+	}
+
+	idx := sort.Search(len(targets), func(i int) bool {
+		return targets[i].line > allowed
+	})
+	if idx >= len(targets) {
+		return nil, fmt.Errorf("%s: directive %q has no target statement", where, name)
+	}
+
+	target := targets[idx]
+	if target.line != allowed+1 {
+		return nil, fmt.Errorf("%s: directive %q must be immediately before its target statement (commented line %d, target line %d)", where, name, allowed, target.line)
+	}
+	return target.stmt, nil
+}
+
+// directiveName renders the directive text for error messages, stopping at the
+// first parenthesis so clauses are not repeated.
+func directiveName(c *ast.Comment) string {
+	text := strings.TrimSpace(strings.TrimPrefix(c.Text, "//gompher"))
+	if idx := strings.IndexAny(text, " \t("); idx >= 0 {
+		text = text[:idx]
+	}
+	return text
+}
+
+// setTarget attaches the target statement to a node-requiring directive, after
+// validating that the Go node kind matches the directive.
+func setTarget(fset *token.FileSet, dir Directive, target ast.Stmt) (Directive, error) {
+	kind := dir.directiveKind()
+	where := formatPos(fset, dirPos(dir))
+
+	switch kind {
+	case DirFor, DirParallelFor, DirTaskloop:
+		switch target.(type) {
+		case *ast.ForStmt, *ast.RangeStmt:
+			// valid
+		default:
+			return nil, fmt.Errorf("%s: directive %q requires a for or range loop, got %T", where, kind, target)
+		}
+	case DirAtomic:
+		switch target.(type) {
+		case *ast.AssignStmt, *ast.IncDecStmt:
+			// valid
+		default:
+			return nil, fmt.Errorf("%s: directive %q requires an assignment or increment/decrement statement, got %T", where, kind, target)
+		}
+	case DirParallel, DirSections, DirParallelSections, DirSection, DirSingle, DirMaster, DirCritical, DirTask, DirTaskgroup:
+		if _, ok := target.(*ast.BlockStmt); !ok {
+			return nil, fmt.Errorf("%s: directive %q requires a block statement, got %T", where, kind, target)
 		}
 	}
+
+	return attachTarget(dir, target), nil
+}
+
+// attachTarget injects the target into the concrete directive struct.
+func attachTarget(dir Directive, target ast.Stmt) Directive {
+	switch d := dir.(type) {
+	case ForDirective:
+		d.Target = target
+		return d
+	case ParallelForDirective:
+		d.Target = target
+		return d
+	case TaskloopDirective:
+		d.Target = target
+		return d
+	case ParallelDirective:
+		d.Node = target
+		return d
+	case ParallelSectionsDirective:
+		d.Node = target
+		return d
+	case SectionsDirective:
+		d.Node = target
+		return d
+	case SectionDirective:
+		d.Node = target
+		return d
+	case SingleDirective:
+		d.Node = target
+		return d
+	case MasterDirective:
+		d.Node = target
+		return d
+	case CriticalDirective:
+		d.Node = target
+		return d
+	case AtomicDirective:
+		d.Node = target
+		return d
+	case TaskDirective:
+		d.Node = target
+		return d
+	case TaskgroupDirective:
+		d.Node = target
+		return d
+	default:
+		return dir
+	}
+}
+
+// setContainer injects the enclosing statement-list container into a point directive.
+func setContainer(dir Directive, container ast.Node) Directive {
+	switch d := dir.(type) {
+	case BarrierDirective:
+		d.Container = container
+		return d
+	case TaskwaitDirective:
+		d.Container = container
+		return d
+	default:
+		return dir
+	}
+}
+
+// isPointDirective reports whether a directive is a standalone synchronization
+// point with no target statement.
+func isPointDirective(kind DirectiveKind) bool {
+	return kind == DirBarrier || kind == DirTaskwait
+}
+
+// dirPos returns the source position recorded on a directive.
+func dirPos(dir Directive) token.Pos {
+	switch d := dir.(type) {
+	case ParallelDirective:
+		return d.Pos
+	case ForDirective:
+		return d.Pos
+	case ParallelForDirective:
+		return d.Pos
+	case SectionsDirective:
+		return d.Pos
+	case ParallelSectionsDirective:
+		return d.Pos
+	case SectionDirective:
+		return d.Pos
+	case SingleDirective:
+		return d.Pos
+	case MasterDirective:
+		return d.Pos
+	case CriticalDirective:
+		return d.Pos
+	case BarrierDirective:
+		return d.Pos
+	case AtomicDirective:
+		return d.Pos
+	case TaskDirective:
+		return d.Pos
+	case TaskwaitDirective:
+		return d.Pos
+	case TaskgroupDirective:
+		return d.Pos
+	case TaskloopDirective:
+		return d.Pos
+	default:
+		return token.NoPos
+	}
+}
+
+// getDirectiveLine extracts the source line number from any directive.
+// Used primarily to preserve the top-to-bottom execution order.
+func getDirectiveLine(dir Directive) int {
+	return dir.line()
+}
+
+// validateSectionContext enforces the sections/section hierarchy:
+//
+//   - every //gompher section must be a direct child statement of a
+//     //gompher sections or //gompher parallel sections block;
+//   - every direct child statement of a sections block must itself be a section.
+func validateSectionContext(fset *token.FileSet, result []AnnotatedNode) error {
+	sectionsBlocks := make(map[*ast.BlockStmt]bool)
+	sectionsOf := make(map[*ast.BlockStmt]SectionDirective)
+
+	for _, n := range result {
+		switch d := n.Directive.(type) {
+		case SectionsDirective:
+			if block, ok := d.Node.(*ast.BlockStmt); ok {
+				sectionsBlocks[block] = true
+			}
+		case ParallelSectionsDirective:
+			if block, ok := d.Node.(*ast.BlockStmt); ok {
+				sectionsBlocks[block] = true
+			}
+		case SectionDirective:
+			if block, ok := d.Node.(*ast.BlockStmt); ok {
+				sectionsOf[block] = d
+			}
+		}
+	}
+
+	// Each section must be a direct child of exactly one sections block.
+	for block, section := range sectionsOf {
+		if !directChildOfAny(block, sectionsBlocks) {
+			return fmt.Errorf("%s: directive %q must be a direct child statement of a //gompher sections block", formatPos(fset, section.Pos), DirSection)
+		}
+	}
+
+	// Every direct child statement of a sections block must be a section.
+	for block := range sectionsBlocks {
+		for _, stmt := range block.List {
+			child, ok := stmt.(*ast.BlockStmt)
+			if !ok {
+				return fmt.Errorf("%s: non-section statement directly inside a //gompher sections block (got %T)", formatPos(fset, stmt.Pos()), stmt)
+			}
+			if _, ok := sectionsOf[child]; !ok {
+				return fmt.Errorf("%s: non-section statement directly inside a //gompher sections block (missing //gompher section)", formatPos(fset, stmt.Pos()))
+			}
+		}
+	}
+
 	return nil
 }
 
-// isGompherComment validates if a raw string is intended for the GompherMP compiler.
+// directChildOfAny reports whether block is an element of one of the given blocks' statement lists.
+func directChildOfAny(block *ast.BlockStmt, parents map[*ast.BlockStmt]bool) bool {
+	for parent := range parents {
+		for _, stmt := range parent.List {
+			if stmt == block {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// isGompherComment reports whether a raw comment starts with the //gompher
+// marker followed by whitespace or end-of-line.
 func isGompherComment(text string) bool {
-	return strings.HasPrefix(text, "//gompher ") || text == "//gompher"
+	rest, ok := strings.CutPrefix(text, "//gompher")
+	if !ok {
+		return false
+	}
+	return rest == "" || rest[0] == ' ' || rest[0] == '\t'
 }
 
 // parseGompherComment isolates spatial tracking from the lexical parsing of a directive.
@@ -244,7 +562,7 @@ func parseGompherComment(fset *token.FileSet, c *ast.Comment) (Directive, error)
 
 	directive, err := parseDirectiveText(text, c.Pos(), line)
 	if err != nil {
-		return nil, fmt.Errorf("line %d: %w", line, err)
+		return nil, fmt.Errorf("%s: %w", formatPos(fset, c.Pos()), err)
 	}
 	return directive, nil
 }
@@ -269,194 +587,237 @@ func parseDirectiveText(text string, p token.Pos, line int) (Directive, error) {
 func buildDirective(kind DirectiveKind, rest string, srcPos pos) (Directive, error) {
 	switch kind {
 	case DirParallel:
-		clauses, err := extractClauses(rest)
-		if err != nil {
-			return nil, err
-		}
-		if err := validateClauses(kind, clauses); err != nil {
-			return nil, err
-		}
-		return ParallelDirective{Clauses: clauses, pos: srcPos}, nil
-
+		return clauseDirective(kind, rest, srcPos, func(clauses []Clause) Directive {
+			return ParallelDirective{Clauses: clauses, pos: srcPos}
+		})
 	case DirFor:
-		clauses, err := extractClauses(rest)
-		if err != nil {
-			return nil, err
-		}
-		if err := validateClauses(kind, clauses); err != nil {
-			return nil, err
-		}
-		return ForDirective{Clauses: clauses, pos: srcPos}, nil
-
+		return clauseDirective(kind, rest, srcPos, func(clauses []Clause) Directive {
+			return ForDirective{Clauses: clauses, pos: srcPos}
+		})
 	case DirParallelFor:
-		clauses, err := extractClauses(rest)
-		if err != nil {
-			return nil, err
-		}
-		if err := validateClauses(kind, clauses); err != nil {
-			return nil, err
-		}
-		return ParallelForDirective{Clauses: clauses, pos: srcPos}, nil
-
+		return clauseDirective(kind, rest, srcPos, func(clauses []Clause) Directive {
+			return ParallelForDirective{Clauses: clauses, pos: srcPos}
+		})
 	case DirSections:
-		clauses, err := extractClauses(rest)
-		if err != nil {
-			return nil, err
-		}
-		if err := validateClauses(kind, clauses); err != nil {
-			return nil, err
-		}
-		return SectionsDirective{Clauses: clauses, pos: srcPos}, nil
-
+		return clauseDirective(kind, rest, srcPos, func(clauses []Clause) Directive {
+			return SectionsDirective{Clauses: clauses, pos: srcPos}
+		})
 	case DirParallelSections:
-		clauses, err := extractClauses(rest)
-		if err != nil {
-			return nil, err
-		}
-		if err := validateClauses(kind, clauses); err != nil {
-			return nil, err
-		}
-		return ParallelSectionsDirective{Clauses: clauses, pos: srcPos}, nil
+		return clauseDirective(kind, rest, srcPos, func(clauses []Clause) Directive {
+			return ParallelSectionsDirective{Clauses: clauses, pos: srcPos}
+		})
+	case DirSingle:
+		return clauseDirective(kind, rest, srcPos, func(clauses []Clause) Directive {
+			return SingleDirective{Clauses: clauses, pos: srcPos}
+		})
+	case DirTask:
+		return clauseDirective(kind, rest, srcPos, func(clauses []Clause) Directive {
+			return TaskDirective{Clauses: clauses, pos: srcPos}
+		})
+	case DirTaskloop:
+		return clauseDirective(kind, rest, srcPos, func(clauses []Clause) Directive {
+			return TaskloopDirective{Clauses: clauses, pos: srcPos}
+		})
 
 	case DirSection:
-		if rest != "" {
-			return nil, fmt.Errorf("directive %q accepts no clauses", kind)
+		if err := requireNoRest(kind, rest); err != nil {
+			return nil, err
 		}
 		return SectionDirective{pos: srcPos}, nil
 
-	case DirSingle:
-		clauses, err := extractClauses(rest)
-		if err != nil {
-			return nil, err
-		}
-		if err := validateClauses(kind, clauses); err != nil {
-			return nil, err
-		}
-		return SingleDirective{Clauses: clauses, pos: srcPos}, nil
-
 	case DirMaster:
-		if rest != "" {
-			return nil, fmt.Errorf("directive %q accepts no clauses", kind)
+		if err := requireNoRest(kind, rest); err != nil {
+			return nil, err
 		}
 		return MasterDirective{pos: srcPos}, nil
 
-	case DirCritical:
-		name := ""
-		if rest != "" {
-			if !strings.HasPrefix(rest, "(") || !strings.HasSuffix(rest, ")") {
-				return nil, fmt.Errorf("critical name must use parentheses: critical(name)")
-			}
-			name = strings.Trim(rest, "()")
-			if name == "" {
-				return nil, fmt.Errorf("critical name cannot be empty")
-			}
-		}
-		return CriticalDirective{Name: name, pos: srcPos}, nil
 	case DirBarrier:
-		if rest != "" {
-			return nil, fmt.Errorf("directive %q accepts no clauses", kind)
+		if err := requireNoRest(kind, rest); err != nil {
+			return nil, err
 		}
 		return BarrierDirective{pos: srcPos}, nil
 
-	case DirAtomic:
-		mode := ""
-		if rest != "" {
-			valid := map[string]bool{"read": true, "write": true, "update": true}
-			if !valid[rest] {
-				return nil, fmt.Errorf("invalid atomic mode: %q", rest)
-			}
-			mode = rest
-		}
-		return AtomicDirective{Mode: mode, pos: srcPos}, nil
-
-	case DirTask:
-		clauses, err := extractClauses(rest)
-		if err != nil {
-			return nil, err
-		}
-		if err := validateClauses(kind, clauses); err != nil {
-			return nil, err
-		}
-		return TaskDirective{Clauses: clauses, pos: srcPos}, nil
-
 	case DirTaskwait:
-		if rest != "" {
-			return nil, fmt.Errorf("directive %q accepts no clauses", kind)
+		if err := requireNoRest(kind, rest); err != nil {
+			return nil, err
 		}
 		return TaskwaitDirective{pos: srcPos}, nil
 
 	case DirTaskgroup:
-		if rest != "" {
-			return nil, fmt.Errorf("directive %q accepts no clauses", kind)
+		if err := requireNoRest(kind, rest); err != nil {
+			return nil, err
 		}
 		return TaskgroupDirective{pos: srcPos}, nil
 
-	case DirTaskloop:
-		clauses, err := extractClauses(rest)
+	case DirCritical:
+		name, err := parseCriticalName(rest)
 		if err != nil {
 			return nil, err
 		}
-		if err := validateClauses(kind, clauses); err != nil {
+		return CriticalDirective{Name: name, pos: srcPos}, nil
+
+	case DirAtomic:
+		mode, err := parseAtomicMode(rest)
+		if err != nil {
 			return nil, err
 		}
-		return TaskloopDirective{Clauses: clauses, pos: srcPos}, nil
+		return AtomicDirective{Mode: mode, pos: srcPos}, nil
 	}
 
 	return nil, fmt.Errorf("unknown directive: %q", kind)
 }
 
-// extractKind matches the base directive name.
-// The 'kinds' array is strictly ordered to evaluate composite names (like "parallel for")
-// before partial names ("parallel" or "for") to prevent premature matching.
+// clauseDirective parses and validates clauses, then builds the concrete directive.
+func clauseDirective(kind DirectiveKind, rest string, srcPos pos, build func([]Clause) Directive) (Directive, error) {
+	clauses, err := extractClauses(rest)
+	if err != nil {
+		return nil, err
+	}
+	if err := validateClauses(kind, clauses); err != nil {
+		return nil, err
+	}
+	return build(clauses), nil
+}
+
+// requireNoRest rejects trailing text on directives that accept no clauses.
+func requireNoRest(kind DirectiveKind, rest string) error {
+	if strings.TrimSpace(rest) != "" {
+		return fmt.Errorf("directive %q accepts no clauses, found %q", kind, snippet(rest))
+	}
+	return nil
+}
+
+// parseCriticalName parses the optional "(name)" suffix of critical.
+func parseCriticalName(rest string) (string, error) {
+	rest = strings.TrimSpace(rest)
+	if rest == "" {
+		return "", nil
+	}
+	if !strings.HasPrefix(rest, "(") {
+		return "", fmt.Errorf("critical name must use parentheses: critical(name)")
+	}
+	end, ok := matchingParen(rest, 0)
+	if !ok {
+		return "", fmt.Errorf("critical has unbalanced parentheses")
+	}
+	if strings.TrimSpace(rest[end+1:]) != "" {
+		return "", fmt.Errorf("critical has trailing text after its name: %q", snippet(rest[end+1:]))
+	}
+	name := strings.TrimSpace(rest[1:end])
+	if name == "" {
+		return "", fmt.Errorf("critical name cannot be empty")
+	}
+	if !isValidVarName(name) {
+		return "", fmt.Errorf("critical: %q is not a valid lock name", name)
+	}
+	return name, nil
+}
+
+// parseAtomicMode parses the optional read/write/update kind of atomic.
+func parseAtomicMode(rest string) (string, error) {
+	word, extra := readWord(rest)
+	if word == "" {
+		if strings.TrimSpace(extra) != "" {
+			return "", fmt.Errorf("invalid atomic mode: %q", snippet(rest))
+		}
+		return "", nil
+	}
+	if strings.TrimSpace(extra) != "" {
+		return "", fmt.Errorf("invalid atomic mode: %q", snippet(rest))
+	}
+	switch word {
+	case "read", "write", "update":
+		return word, nil
+	}
+	return "", fmt.Errorf("invalid atomic mode: %q (want read, write or update)", word)
+}
+
+// extractKind identifies the base directive name and returns the remaining text.
+// Composite names ("parallel for", "parallel sections") are resolved by reading
+// the next word, so tabs and repeated spaces are accepted as separators.
 func extractKind(text string) (DirectiveKind, string, error) {
-	kinds := []DirectiveKind{
-		DirParallelFor,
-		DirParallelSections,
-		DirParallel,
-		DirFor,
-		DirSections,
-		DirSection,
-		DirSingle,
-		DirMaster,
-		DirCritical,
-		DirBarrier,
-		DirAtomic,
-		DirTask,
-		DirTaskwait,
-		DirTaskgroup,
-		DirTaskloop,
+	if strings.TrimSpace(text) == "" {
+		return "", "", fmt.Errorf("empty //gompher directive")
 	}
 
-	for _, kind := range kinds {
-		prefix := string(kind)
-		if text == prefix {
-			return kind, "", nil
-		}
-		if strings.HasPrefix(text, prefix+" ") {
-			rest := strings.TrimPrefix(text, prefix+" ")
-			return kind, strings.TrimSpace(rest), nil
-		}
+	word, rest := readWord(text)
 
-		if strings.HasPrefix(text, prefix+"(") {
-			rest := strings.TrimPrefix(text, prefix)
-			return kind, strings.TrimSpace(rest), nil
+	switch word {
+	case "parallel":
+		next, rest2 := readWord(rest)
+		switch next {
+		case "for":
+			return DirParallelFor, strings.TrimSpace(rest2), nil
+		case "sections":
+			return DirParallelSections, strings.TrimSpace(rest2), nil
 		}
+		return DirParallel, strings.TrimSpace(rest), nil
+
+	case "for":
+		return DirFor, strings.TrimSpace(rest), nil
+	case "sections":
+		return DirSections, strings.TrimSpace(rest), nil
+	case "section":
+		return DirSection, strings.TrimSpace(rest), nil
+	case "single":
+		return DirSingle, strings.TrimSpace(rest), nil
+	case "master":
+		return DirMaster, strings.TrimSpace(rest), nil
+	case "critical":
+		return DirCritical, strings.TrimSpace(rest), nil
+	case "barrier":
+		return DirBarrier, strings.TrimSpace(rest), nil
+	case "atomic":
+		return DirAtomic, strings.TrimSpace(rest), nil
+	case "task":
+		return DirTask, strings.TrimSpace(rest), nil
+	case "taskwait":
+		return DirTaskwait, strings.TrimSpace(rest), nil
+	case "taskgroup":
+		return DirTaskgroup, strings.TrimSpace(rest), nil
+	case "taskloop":
+		return DirTaskloop, strings.TrimSpace(rest), nil
 	}
 
-	return "", "", fmt.Errorf("unknown directive: %q", text)
+	if word == "" {
+		return "", "", fmt.Errorf("empty //gompher directive")
+	}
+	return "", "", fmt.Errorf("unknown directive: %q", word)
 }
 
 // validClauses defines the strict compliance mapping for OpenMP directives.
 // Contextless or synchronization directives accept no clauses and are omitted here.
 var validClauses = map[DirectiveKind][]ClauseKind{
-	DirParallel:         {ClausePrivate, ClauseFirstPrivate, ClauseShared},
-	DirFor:              {ClausePrivate, ClauseFirstPrivate, ClauseLastPrivate, ClauseReduction, ClauseSchedule},
-	DirParallelFor:      {ClausePrivate, ClauseFirstPrivate, ClauseLastPrivate, ClauseShared, ClauseReduction, ClauseSchedule},
-	DirSections:         {ClausePrivate, ClauseFirstPrivate, ClauseLastPrivate, ClauseReduction},
-	DirParallelSections: {ClausePrivate, ClauseFirstPrivate, ClauseLastPrivate, ClauseReduction, ClauseShared},
-	DirSingle:           {ClausePrivate, ClauseFirstPrivate},
-	DirTask:             {ClausePrivate, ClauseFirstPrivate, ClauseShared, ClauseDepend},
-	DirTaskloop:         {ClausePrivate, ClauseFirstPrivate, ClauseGrainsize},
+	DirParallel: {
+		ClausePrivate, ClauseFirstPrivate, ClauseShared, ClauseReduction,
+		ClauseNumThreads, ClauseIf,
+	},
+	DirFor: {
+		ClausePrivate, ClauseFirstPrivate, ClauseLastPrivate, ClauseShared,
+		ClauseReduction, ClauseSchedule, ClauseNowait,
+	},
+	DirParallelFor: {
+		ClausePrivate, ClauseFirstPrivate, ClauseLastPrivate, ClauseShared,
+		ClauseReduction, ClauseSchedule, ClauseNumThreads, ClauseIf,
+	},
+	DirSections: {
+		ClausePrivate, ClauseFirstPrivate, ClauseLastPrivate, ClauseShared,
+		ClauseReduction, ClauseNowait,
+	},
+	DirParallelSections: {
+		ClausePrivate, ClauseFirstPrivate, ClauseLastPrivate, ClauseShared,
+		ClauseReduction, ClauseNumThreads, ClauseIf,
+	},
+	DirSingle: {
+		ClausePrivate, ClauseFirstPrivate, ClauseNowait,
+	},
+	DirTask: {
+		ClausePrivate, ClauseFirstPrivate, ClauseShared, ClauseDepend, ClauseIf,
+	},
+	DirTaskloop: {
+		ClausePrivate, ClauseFirstPrivate, ClauseLastPrivate, ClauseShared,
+		ClauseReduction, ClauseGrainsize, ClauseNogroup,
+	},
 }
 
 // validateClauses cross-references extracted clauses against the validClauses map,
@@ -486,4 +847,14 @@ func validateClauses(kind DirectiveKind, clauses []Clause) error {
 	}
 
 	return nil
+}
+
+// formatPos renders a token position as file:line (or line N when the parser
+// was given no filename).
+func formatPos(fset *token.FileSet, p token.Pos) string {
+	pos := fset.Position(p)
+	if pos.Filename != "" {
+		return fmt.Sprintf("%s:%d", pos.Filename, pos.Line)
+	}
+	return fmt.Sprintf("line %d", pos.Line)
 }
