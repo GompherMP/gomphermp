@@ -1,129 +1,197 @@
 package runtime
 
-import (
-	"sync"
+import "unsafe"
+
+// DepKind is the access mode of a dependency token.
+type DepKind uint8
+
+const (
+	// DepIn is a read dependency.
+	DepIn DepKind = iota
+	// DepOut is a write dependency.
+	DepOut
+	// DepInOut is a read-modify-write dependency.
+	DepInOut
 )
 
-// depEntry tracks the completion signals for a single dependency token (variable address).
+// Dep describes one data-flow dependency. Only the address of the variable is
+// used as a correlation key; the runtime never dereferences it. keepAlive holds
+// a reference to the original pointer so the token cannot be collected while
+// the task is pending.
+type Dep struct {
+	addr      uintptr
+	keepAlive any
+	kind      DepKind
+}
+
+// In declares a read dependency on *p.
+func In[T any](p *T) Dep {
+	return Dep{addr: uintptr(unsafe.Pointer(p)), keepAlive: p, kind: DepIn}
+}
+
+// Out declares a write dependency on *p.
+func Out[T any](p *T) Dep {
+	return Dep{addr: uintptr(unsafe.Pointer(p)), keepAlive: p, kind: DepOut}
+}
+
+// InOut declares a read-modify-write dependency on *p.
+func InOut[T any](p *T) Dep {
+	return Dep{addr: uintptr(unsafe.Pointer(p)), keepAlive: p, kind: DepInOut}
+}
+
+// depEntry tracks the unfinished predecessor tasks for one address. All access
+// is guarded by the owning TaskScope's depMu.
 type depEntry struct {
-	writerDone  chan struct{}   // last out/inout task's done channel, nil if none
-	readersDone []chan struct{} // active in tasks' done channels
+	writer  *taskNode
+	readers []*taskNode
 }
 
-var (
-	depRegistry   = make(map[uintptr]*depEntry)
-	depRegistryMu sync.Mutex
-)
-
-// getOrCreateEntry retrieves or creates a depEntry for the given address token.
-func getOrCreateEntry(addr uintptr) *depEntry {
-	if e, ok := depRegistry[addr]; ok {
-		return e
+func (e *depEntry) prune() {
+	if e.writer != nil && e.writer.finished.Load() {
+		e.writer = nil
 	}
-	e := &depEntry{}
-	depRegistry[addr] = e
-	return e
+	if len(e.readers) > 0 {
+		live := e.readers[:0]
+		for _, r := range e.readers {
+			if !r.finished.Load() {
+				live = append(live, r)
+			}
+		}
+		for i := len(live); i < len(e.readers); i++ {
+			e.readers[i] = nil
+		}
+		e.readers = live
+	}
 }
 
-// isClosed reports whether ch has been closed, without blocking.
-func isClosed(ch chan struct{}) bool {
-	select {
-	case <-ch:
-		return true
+func (e *depEntry) empty() bool {
+	return e.writer == nil && len(e.readers) == 0
+}
+
+func mergeDepKind(a, b DepKind) DepKind {
+	read := a == DepIn || a == DepInOut || b == DepIn || b == DepInOut
+	write := a == DepOut || a == DepInOut || b == DepOut || b == DepInOut
+	switch {
+	case read && write:
+		return DepInOut
+	case write:
+		return DepOut
 	default:
-		return false
+		return DepIn
 	}
 }
 
-// claimDeps atomically collects the signals this task must wait for and
-// registers done in the registry as writer or reader for each address token.
-// Waiting on the returned signals happens after unlock, inside the goroutine.
-// Stale signals from already-finished tasks are pruned during this call.
-func claimDeps(done chan struct{}, ins, outs, inouts []uintptr) []chan struct{} {
-	depRegistryMu.Lock()
-	defer depRegistryMu.Unlock()
-
-	var signals []chan struct{}
-
-	// in: wait for current writer only; register as reader so future writers wait for us.
-	for _, addr := range ins {
-		e := getOrCreateEntry(addr)
-		if e.writerDone != nil {
-			if isClosed(e.writerDone) {
-				e.writerDone = nil // prune: writer already finished
-			} else {
-				signals = append(signals, e.writerDone)
-			}
-		}
-		e.readersDone = append(e.readersDone, done)
+// dedupeDeps collapses repeated addresses and merges their access modes. This
+// is what makes the same address appearing twice in one task harmless: without
+// it, a task could register itself as its own predecessor and deadlock.
+func dedupeDeps(deps []Dep) []Dep {
+	if len(deps) == 0 {
+		return nil
+	}
+	if len(deps) == 1 {
+		return deps
 	}
 
-	// out: wait for current writer and all active readers; replace as new writer.
-	for _, addr := range outs {
-		e := getOrCreateEntry(addr)
-		if e.writerDone != nil && !isClosed(e.writerDone) {
-			signals = append(signals, e.writerDone)
-		}
-		for _, ch := range e.readersDone {
-			if !isClosed(ch) {
-				signals = append(signals, ch)
+	out := make([]Dep, 0, len(deps))
+	index := make(map[uintptr]int, len(deps))
+	for _, d := range deps {
+		if j, ok := index[d.addr]; ok {
+			out[j].kind = mergeDepKind(out[j].kind, d.kind)
+			if out[j].keepAlive == nil {
+				out[j].keepAlive = d.keepAlive
 			}
+			continue
 		}
-		e.writerDone = done
-		e.readersDone = nil
+		index[d.addr] = len(out)
+		out = append(out, d)
 	}
-
-	// inout: same as out - serialises with all prior readers and writers.
-	for _, addr := range inouts {
-		e := getOrCreateEntry(addr)
-		if e.writerDone != nil && !isClosed(e.writerDone) {
-			signals = append(signals, e.writerDone)
-		}
-		for _, ch := range e.readersDone {
-			if !isClosed(ch) {
-				signals = append(signals, ch)
-			}
-		}
-		e.writerDone = done
-		e.readersDone = nil
-	}
-
-	return signals
+	return out
 }
 
-// resetDeps clears the dependency registry. Safe to call only once all tasks
-// that registered dependency tokens have finished (guaranteed at Taskgroup exit).
-func resetDeps() {
-	depRegistryMu.Lock()
-	depRegistry = make(map[uintptr]*depEntry)
-	depRegistryMu.Unlock()
+func addSuccessor(pred, succ *taskNode) {
+	// Called with scope.depMu held.
+	succ.pendingDeps.Add(1)
+	pred.successors = append(pred.successors, succ)
 }
 
-// TaskWithDepend submits body as a task with data-flow dependency ordering.
-// ins, outs, inouts are variable addresses used as dependency tokens - they are
-// never dereferenced; the address is a correlation key only.
-// The task is submitted immediately; dependency waiting happens inside the goroutine.
-func TaskWithDepend(body func(), ins, outs, inouts []uintptr) {
-	h := newHandle()
-
-	signals := claimDeps(h.done, ins, outs, inouts)
-
-	parent := currentTask()
-	if parent != nil {
-		parent.mu.Lock()
-		parent.children = append(parent.children, h)
-		parent.mu.Unlock()
+// registerDeps wires n into the scope's dependency table. It never blocks a
+// goroutine: a task either becomes ready immediately or is recorded as a
+// successor of its unfinished predecessors.
+func (s *TaskScope) registerDeps(n *taskNode, deps []Dep) {
+	s.depMu.Lock()
+	if s.deps == nil {
+		s.deps = make(map[uintptr]*depEntry, len(deps))
 	}
 
-	go func() {
-		registerTask(h)
-		defer close(h.done)
-		defer unregisterTask()
+	for _, d := range deps {
+		e := s.deps[d.addr]
+		if e == nil {
+			e = &depEntry{}
+			s.deps[d.addr] = e
+		}
+		e.prune()
 
-		for _, sig := range signals {
-			<-sig
+		read := d.kind == DepIn || d.kind == DepInOut
+		write := d.kind == DepOut || d.kind == DepInOut
+
+		if read && !write {
+			if e.writer != nil {
+				addSuccessor(e.writer, n)
+			}
+			e.readers = append(e.readers, n)
+		}
+		if write {
+			if e.writer != nil {
+				addSuccessor(e.writer, n)
+			}
+			for _, r := range e.readers {
+				addSuccessor(r, n)
+			}
+			e.writer = n
+			e.readers = nil
 		}
 
-		body()
-	}()
+		n.depAddrs = append(n.depAddrs, d.addr)
+		if d.keepAlive != nil {
+			n.keepAlive = append(n.keepAlive, d.keepAlive)
+		}
+	}
+	// n is ready if it has no unfinished predecessors. The check happens while
+	// depMu is still held, so a predecessor cannot finish between the count and
+	// the enqueue and enqueue n a second time.
+	if n.pendingDeps.Load() == 0 {
+		n.enqueueNode()
+	}
+	s.depMu.Unlock()
+}
+
+// finishDeps marks n finished, releases each successor, and prunes n from the
+// scope's dependency table. It runs on every exit path, including panics.
+func (s *TaskScope) finishDeps(n *taskNode) {
+	s.depMu.Lock()
+	n.finished.Store(true)
+
+	var ready []*taskNode
+	for _, succ := range n.successors {
+		if succ.pendingDeps.Add(-1) == 0 {
+			ready = append(ready, succ)
+		}
+	}
+	n.successors = nil
+
+	for _, addr := range n.depAddrs {
+		if e := s.deps[addr]; e != nil {
+			e.prune()
+			if e.empty() {
+				delete(s.deps, addr)
+			}
+		}
+	}
+	n.depAddrs = nil
+	n.keepAlive = nil
+	s.depMu.Unlock()
+
+	for _, succ := range ready {
+		succ.enqueueNode()
+	}
 }

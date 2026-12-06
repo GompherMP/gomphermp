@@ -1,865 +1,582 @@
 package runtime
 
 import (
-	"sort"
+	"math"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 )
 
-// TestFor_BasicExecution verifies that the team collectively executes every
-// iteration exactly once.
-func TestFor_BasicExecution(t *testing.T) {
-	const iterations = 100
-	var counter int64
+func TestParallel_ThreadIDsAndCount(t *testing.T) {
+	withPool(t, 4)
 
-	Parallel(func(threadID int) {
-		For(threadID, func(i int) {
-			atomic.AddInt64(&counter, 1)
-		}, iterations)
+	var counts [4]atomic.Int32
+	var bad atomic.Int32
+	Parallel(4, func(th *Thread) {
+		id := th.ID()
+		if id < 0 || id >= 4 || th.NumThreads() != 4 {
+			bad.Add(1)
+			return
+		}
+		counts[id].Add(1)
+		if th.TaskScope() == nil {
+			bad.Add(1)
+		}
 	})
 
-	if counter != iterations {
-		t.Errorf("expected %d iterations, got %d", iterations, counter)
+	if bad.Load() != 0 {
+		t.Fatalf("observed %d invalid thread descriptors", bad.Load())
 	}
-}
-
-// TestFor_CorrectIterationValues verifies each index is processed exactly once
-// across the team, with the right value.
-func TestFor_CorrectIterationValues(t *testing.T) {
-	const iterations = 100
-	results := make([]int, iterations)
-
-	Parallel(func(threadID int) {
-		For(threadID, func(i int) {
-			results[i] = i * i
-		}, iterations)
-	})
-
-	for i := 0; i < iterations; i++ {
-		expected := i * i
-		if results[i] != expected {
-			t.Errorf("results[%d] = %d, expected %d", i, results[i], expected)
+	for i := range counts {
+		if got := counts[i].Load(); got != 1 {
+			t.Errorf("thread %d executed %d times, want 1", i, got)
 		}
 	}
 }
 
-// TestFor_ZeroIterations verifies an empty iteration space runs no body calls
-// but still lets every goroutine reach the loop's implicit barrier.
-func TestFor_ZeroIterations(t *testing.T) {
-	var counter int64
+func TestParallel_DefaultUsesPoolSize(t *testing.T) {
+	withPool(t, 3)
 
-	Parallel(func(threadID int) {
-		For(threadID, func(i int) {
-			atomic.AddInt64(&counter, 1)
-		}, 0)
-	})
-
-	if counter != 0 {
-		t.Errorf("expected 0 iterations, got %d", counter)
-	}
-}
-
-// TestFor_NegativeIterations verifies a negative iteration count is treated as
-// empty.
-func TestFor_NegativeIterations(t *testing.T) {
-	var counter int64
-
-	Parallel(func(threadID int) {
-		For(threadID, func(i int) {
-			atomic.AddInt64(&counter, 1)
-		}, -10)
-	})
-
-	if counter != 0 {
-		t.Errorf("expected 0 iterations for negative input, got %d", counter)
-	}
-}
-
-// TestFor_WithClampedPoolSize verifies that For still executes every iteration
-// after the pool is clamped to a single worker (team of one).
-func TestFor_WithClampedPoolSize(t *testing.T) {
-	originalSize := PoolSize()
-	defer SetPoolSize(originalSize)
-
-	const iterations = 10
-
-	for _, requested := range []int{0, -5} {
-		SetPoolSize(requested) // clamped to 1
-		var counter int64
-		Parallel(func(threadID int) {
-			For(threadID, func(i int) {
-				atomic.AddInt64(&counter, 1)
-			}, iterations)
-		})
-		if counter != iterations {
-			t.Errorf("SetPoolSize(%d): expected %d iterations, got %d", requested, iterations, counter)
+	var total atomic.Int32
+	var wrong atomic.Int32
+	Parallel(0, func(th *Thread) {
+		if th.NumThreads() != 3 {
+			wrong.Add(1)
 		}
+		total.Add(1)
+	})
+	if total.Load() != 3 || wrong.Load() != 0 {
+		t.Fatalf("Parallel(0): total=%d wrong=%d, want 3/0", total.Load(), wrong.Load())
 	}
 }
 
-// TestFor_StandaloneRunsSequentially verifies the degraded path: called
-// outside any parallel region (no team), For runs the entire loop in the
-// calling goroutine, so it remains usable even when misused without an
-// enclosing Parallel.
-func TestFor_StandaloneRunsSequentially(t *testing.T) {
-	const iterations = 50
-	results := make([]int, iterations)
+func TestParallelIf(t *testing.T) {
+	withPool(t, 4)
 
-	// No enclosing Parallel: getCurrentTeam() is nil.
-	For(0, func(i int) {
-		results[i] = i + 1
-	}, iterations)
-
-	for i := 0; i < iterations; i++ {
-		if results[i] != i+1 {
-			t.Errorf("results[%d] = %d, expected %d", i, results[i], i+1)
+	var seqCalls atomic.Int32
+	ParallelIf(false, 4, func(th *Thread) {
+		if th.ID() != 0 || th.NumThreads() != 1 {
+			t.Errorf("sequential ParallelIf got id=%d n=%d", th.ID(), th.NumThreads())
 		}
+		seqCalls.Add(1)
+	})
+	if seqCalls.Load() != 1 {
+		t.Fatalf("ParallelIf(false) ran %d times, want 1", seqCalls.Load())
+	}
+
+	var parCalls atomic.Int32
+	ParallelIf(true, 4, func(th *Thread) { parCalls.Add(1) })
+	if parCalls.Load() != 4 {
+		t.Fatalf("ParallelIf(true) ran %d times, want 4", parCalls.Load())
 	}
 }
 
-// TestFor_FewerIterationsThanThreads verifies correctness when there are fewer
-// iterations than team members: every iteration runs exactly once even though
-// some goroutines get an empty chunk.
-func TestFor_FewerIterationsThanThreads(t *testing.T) {
-	originalSize := PoolSize()
-	defer SetPoolSize(originalSize)
-
-	SetPoolSize(8)
-
-	const iterations = 3
-	counts := make([]int64, iterations)
-
-	Parallel(func(threadID int) {
-		For(threadID, func(i int) {
-			atomic.AddInt64(&counts[i], 1)
-		}, iterations)
-	})
-
-	for i := 0; i < iterations; i++ {
-		if counts[i] != 1 {
-			t.Errorf("iteration %d ran %d times, expected exactly 1", i, counts[i])
-		}
-	}
-}
-
-// TestParallel_AllThreadsExecute verifies all threads execute the body.
-func TestParallel_AllThreadsExecute(t *testing.T) {
-	const threads = 4
-	originalSize := PoolSize()
-	defer SetPoolSize(originalSize)
-
-	SetPoolSize(threads)
-
-	executed := make([]bool, threads)
-	var mu sync.Mutex
-
-	Parallel(func(threadID int) {
-		mu.Lock()
-		executed[threadID] = true
-		mu.Unlock()
-	})
-
-	for i := 0; i < threads; i++ {
-		if !executed[i] {
-			t.Errorf("thread %d did not execute", i)
-		}
-	}
-}
-
-// TestParallel_CorrectThreadIDs verifies each thread receives correct ID.
-func TestParallel_CorrectThreadIDs(t *testing.T) {
-	const threads = 8
-	originalSize := PoolSize()
-	defer SetPoolSize(originalSize)
-
-	SetPoolSize(threads)
-
-	ids := make([]int, threads)
-	var mu sync.Mutex
-
-	Parallel(func(threadID int) {
-		mu.Lock()
-		ids[threadID] = threadID
-		mu.Unlock()
-	})
-
-	for i := 0; i < threads; i++ {
-		if ids[i] != i {
-			t.Errorf("ids[%d] = %d, expected %d", i, ids[i], i)
-		}
-	}
-}
-
-// TestParallel_ImplicitBarrier verifies all threads finish before return.
-func TestParallel_ImplicitBarrier(t *testing.T) {
-	var counter int64
-
-	Parallel(func(threadID int) {
-		atomic.AddInt64(&counter, 1)
-	})
-
-	// If the implicit barrier works, counter should equal the pool size.
-	if counter != int64(PoolSize()) {
-		t.Errorf("expected counter=%d, got %d", PoolSize(), counter)
-	}
-}
-
-// TestParallel_WithClampedPoolSize verifies that Parallel continues to execute
-// the body when the pool size is set to invalid values (zero or negative),
-// which SetPoolSize internally clamps to the minimum of one.
-func TestParallel_WithClampedPoolSize(t *testing.T) {
-	originalSize := PoolSize()
-	defer SetPoolSize(originalSize)
-
-	// Pool size 0 -> clamped to 1, body runs exactly once.
-	SetPoolSize(0)
-	var counter int64
-	Parallel(func(threadID int) {
-		atomic.AddInt64(&counter, 1)
-	})
-	if counter != 1 {
-		t.Errorf("expected 1 execution after SetPoolSize(0), got %d", counter)
-	}
-
-	// Pool size -3 -> clamped to 1 as well.
-	SetPoolSize(-3)
-	counter = 0
-	Parallel(func(threadID int) {
-		atomic.AddInt64(&counter, 1)
-	})
-	if counter != 1 {
-		t.Errorf("expected 1 execution after SetPoolSize(-3), got %d", counter)
-	}
-}
-
-// TestParallel_NestedSerializes verifies that Parallel invoked from inside an
-// already-active parallel region runs the body exactly once with thread ID 0
-// rather than spawning a second team.
 func TestParallel_NestedSerializes(t *testing.T) {
-	originalSize := PoolSize()
-	defer SetPoolSize(originalSize)
-	SetPoolSize(4)
+	withPool(t, 4)
 
-	var (
-		innerInvocations int64
-		maxInnerID       int64
-		mu               sync.Mutex
-	)
-
-	Parallel(func(outerID int) {
-		Parallel(func(innerID int) {
-			atomic.AddInt64(&innerInvocations, 1)
-			mu.Lock()
-			if int64(innerID) > maxInnerID {
-				maxInnerID = int64(innerID)
+	var outerCalls, innerCalls atomic.Int32
+	var bad atomic.Int32
+	Parallel(4, func(outer *Thread) {
+		outerCalls.Add(1)
+		outer.Parallel(8, func(inner *Thread) {
+			innerCalls.Add(1)
+			if inner.ID() != 0 || inner.NumThreads() != 1 {
+				bad.Add(1)
 			}
-			mu.Unlock()
+		})
+		outer.ParallelIf(true, 8, func(inner *Thread) {
+			if inner.ID() != 0 || inner.NumThreads() != 1 {
+				bad.Add(1)
+			}
 		})
 	})
 
-	// Each of the 4 outer goroutines runs its nested Parallel exactly once.
-	if innerInvocations != 4 {
-		t.Errorf("expected 4 nested executions (one per outer thread), got %d", innerInvocations)
+	if outerCalls.Load() != 4 {
+		t.Fatalf("outer body ran %d times, want 4", outerCalls.Load())
 	}
-	// In serialized nested mode every inner thread ID must be 0.
-	if maxInnerID != 0 {
-		t.Errorf("expected nested thread ID = 0, observed max = %d", maxInnerID)
+	if innerCalls.Load() != 4 {
+		t.Fatalf("nested body ran %d times, want 4 (one per outer thread)", innerCalls.Load())
+	}
+	if bad.Load() != 0 {
+		t.Fatalf("nested regions did not serialize into one-thread teams")
 	}
 }
 
-// TestParallel_NestedTeamSizeIsOne verifies that CurrentTeamSize() observed
-// from inside a nested parallel region reports 1, reflecting the virtual
-// single-thread team used for serialized nesting.
-func TestParallel_NestedTeamSizeIsOne(t *testing.T) {
-	originalSize := PoolSize()
-	defer SetPoolSize(originalSize)
-	SetPoolSize(4)
-
-	var (
-		innerSize int64
-		mu        sync.Mutex
-	)
-
-	Parallel(func(outerID int) {
-		Parallel(func(innerID int) {
-			mu.Lock()
-			innerSize = int64(CurrentTeamSize())
-			mu.Unlock()
+func TestParallel_PanicRepanicsWithoutDeadlock(t *testing.T) {
+	withPool(t, 4)
+	r := runWithTimeout(t, 5*time.Second, "parallel panic", func() {
+		Parallel(4, func(th *Thread) {
+			if th.ID() == 1 {
+				panic("boom")
+			}
+			th.Barrier()
 		})
 	})
-
-	if innerSize != 1 {
-		t.Errorf("expected CurrentTeamSize() == 1 inside nested Parallel, got %d", innerSize)
+	if r != "boom" {
+		t.Fatalf("recovered %v, want boom", r)
 	}
 }
 
-// TestParallelFor_DistributesWork verifies iterations are distributed correctly.
-func TestParallelFor_DistributesWork(t *testing.T) {
-	const iterations = 100
-	results := make([]bool, iterations)
-
-	ParallelFor(func(i int) {
-		results[i] = true
-	}, iterations)
-
-	for i := 0; i < iterations; i++ {
-		if !results[i] {
-			t.Errorf("iteration %d was not executed", i)
-		}
-	}
-}
-
-// TestParallelFor_CorrectValues verifies each iteration receives correct index.
-func TestParallelFor_CorrectValues(t *testing.T) {
-	const iterations = 50
-	results := make([]int, iterations)
-
-	ParallelFor(func(i int) {
-		results[i] = i * 2
-	}, iterations)
-
-	for i := 0; i < iterations; i++ {
-		expected := i * 2
-		if results[i] != expected {
-			t.Errorf("results[%d] = %d, expected %d", i, results[i], expected)
-		}
-	}
-}
-
-// TestParallelFor_ZeroIterations verifies ParallelFor handles zero iterations.
-func TestParallelFor_ZeroIterations(t *testing.T) {
-	var counter int64
-
-	ParallelFor(func(i int) {
-		atomic.AddInt64(&counter, 1)
-	}, 0)
-
-	if counter != 0 {
-		t.Errorf("expected 0 iterations, got %d", counter)
-	}
-}
-
-// TestParallelFor_NegativeIterations verifies ParallelFor rejects negative iteration counts.
-// Symmetric counterpart of TestFor_NegativeIterations.
-func TestParallelFor_NegativeIterations(t *testing.T) {
-	var counter int64
-
-	ParallelFor(func(i int) {
-		atomic.AddInt64(&counter, 1)
-	}, -7)
-
-	if counter != 0 {
-		t.Errorf("expected 0 iterations for negative input, got %d", counter)
-	}
-}
-
-// TestParallelFor_WithClampedPoolSize verifies that ParallelFor continues to
-// execute every iteration after the pool size is clamped to one.
-func TestParallelFor_WithClampedPoolSize(t *testing.T) {
-	originalSize := PoolSize()
-	defer SetPoolSize(originalSize)
-
-	SetPoolSize(0)
-
-	const iterations = 10
-	var counter int64
-
-	ParallelFor(func(i int) {
-		atomic.AddInt64(&counter, 1)
-	}, iterations)
-
-	if counter != iterations {
-		t.Errorf("expected %d iterations, got %d", iterations, counter)
-	}
-}
-
-// TestForDynamic_AllIterationsExecute verifies every iteration runs exactly once.
-func TestParallelForDynamic_AllIterationsExecute(t *testing.T) {
-	const iterations = 100
-	counts := make([]int64, iterations)
-
-	ParallelForDynamic(func(i int) {
-		atomic.AddInt64(&counts[i], 1)
-	}, iterations, 5)
-
-	for i := 0; i < iterations; i++ {
-		if counts[i] != 1 {
-			t.Errorf("iteration %d executed %d times, expected exactly 1", i, counts[i])
-		}
-	}
-}
-
-// TestForDynamic_CorrectValues verifies each iteration receives its index.
-func TestParallelForDynamic_CorrectValues(t *testing.T) {
-	const iterations = 50
-	results := make([]int, iterations)
-
-	ParallelForDynamic(func(i int) {
-		results[i] = i * 2
-	}, iterations, 10)
-
-	for i := 0; i < iterations; i++ {
-		expected := i * 2
-		if results[i] != expected {
-			t.Errorf("results[%d] = %d, expected %d", i, results[i], expected)
-		}
-	}
-}
-
-// TestForDynamic_ChunkSizeOne verifies execution with chunkSize=1 (one iteration per claim).
-func TestParallelForDynamic_ChunkSizeOne(t *testing.T) {
-	const iterations = 30
-	var counter int64
-
-	ParallelForDynamic(func(i int) {
-		atomic.AddInt64(&counter, 1)
-	}, iterations, 1)
-
-	if counter != iterations {
-		t.Errorf("expected %d iterations, got %d", iterations, counter)
-	}
-}
-
-// TestForDynamic_ChunkSizeLargerThanIterations verifies a single goroutine
-// takes all iterations when the chunk size exceeds the iteration count.
-func TestParallelForDynamic_ChunkSizeLargerThanIterations(t *testing.T) {
-	const iterations = 10
-	var counter int64
-
-	ParallelForDynamic(func(i int) {
-		atomic.AddInt64(&counter, 1)
-	}, iterations, 1000)
-
-	if counter != iterations {
-		t.Errorf("expected %d iterations, got %d", iterations, counter)
-	}
-}
-
-// TestForDynamic_ZeroIterations verifies the function returns immediately.
-func TestParallelForDynamic_ZeroIterations(t *testing.T) {
-	var counter int64
-
-	ParallelForDynamic(func(i int) {
-		atomic.AddInt64(&counter, 1)
-	}, 0, 5)
-
-	if counter != 0 {
-		t.Errorf("expected 0 iterations, got %d", counter)
-	}
-}
-
-// TestForDynamic_NegativeIterations verifies negative input is rejected.
-func TestParallelForDynamic_NegativeIterations(t *testing.T) {
-	var counter int64
-
-	ParallelForDynamic(func(i int) {
-		atomic.AddInt64(&counter, 1)
-	}, -5, 2)
-
-	if counter != 0 {
-		t.Errorf("expected 0 iterations for negative input, got %d", counter)
-	}
-}
-
-// TestForDynamic_InvalidChunkSize verifies chunkSize <= 0 is corrected to 1.
-func TestParallelForDynamic_InvalidChunkSize(t *testing.T) {
-	const iterations = 20
-	var counter int64
-
-	ParallelForDynamic(func(i int) {
-		atomic.AddInt64(&counter, 1)
-	}, iterations, 0)
-
-	if counter != iterations {
-		t.Errorf("chunkSize=0: expected %d iterations, got %d", iterations, counter)
-	}
-
-	counter = 0
-	ParallelForDynamic(func(i int) {
-		atomic.AddInt64(&counter, 1)
-	}, iterations, -3)
-
-	if counter != iterations {
-		t.Errorf("chunkSize=-3: expected %d iterations, got %d", iterations, counter)
-	}
-}
-
-// TestForDynamic_WithClampedPoolSize verifies that ForDynamic continues to
-// execute every iteration after the pool size is clamped to one by an
-// invalid SetPoolSize argument.
-func TestParallelForDynamic_WithClampedPoolSize(t *testing.T) {
-	originalSize := PoolSize()
-	defer SetPoolSize(originalSize)
-
-	SetPoolSize(0)
-
-	const iterations = 15
-	var counter int64
-
-	ParallelForDynamic(func(i int) {
-		atomic.AddInt64(&counter, 1)
-	}, iterations, 4)
-
-	if counter != iterations {
-		t.Errorf("expected %d iterations, got %d", iterations, counter)
-	}
-}
-
-// TestParallelForDynamic_DistributesAcrossGoroutines verifies that work is
-// actually dispatched to multiple goroutines, not serialized to one. Each
-// iteration sleeps briefly so a single fast goroutine cannot drain the whole
-// chunk queue before its teammates start claiming - without that, dynamic
-// scheduling is free to (legitimately) run everything on one goroutine, which
-// would make the multi-goroutine assertion racy.
-func TestParallelForDynamic_DistributesAcrossGoroutines(t *testing.T) {
-	originalSize := PoolSize()
-	defer SetPoolSize(originalSize)
-
-	SetPoolSize(4)
-
-	const iterations = 40
-	var (
-		seenIDs sync.Map
-		counter int64
-	)
-
-	ParallelForDynamic(func(i int) {
-		seenIDs.Store(getGoroutineID(), struct{}{})
-		atomic.AddInt64(&counter, 1)
-		time.Sleep(time.Millisecond)
-	}, iterations, 1)
-
-	if counter != iterations {
-		t.Fatalf("expected %d iterations, got %d", iterations, counter)
-	}
-
-	distinct := 0
-	seenIDs.Range(func(_, _ any) bool {
-		distinct++
-		return true
-	})
-	if distinct < 2 {
-		t.Errorf("expected at least 2 distinct goroutines to participate, saw %d", distinct)
-	}
-}
-
-// TestForDynamic_StressNoRace runs many iterations with the smallest possible
-// chunk size to stress the shared atomic counter. Every iteration must run
-// exactly once with no losses or duplicates, even under maximum contention.
-func TestParallelForDynamic_StressNoRace(t *testing.T) {
-	const iterations = 10000
-	results := make([]int64, iterations)
-
-	ParallelForDynamic(func(i int) {
-		atomic.AddInt64(&results[i], 1)
-	}, iterations, 1)
-
-	for i := 0; i < iterations; i++ {
-		if results[i] != 1 {
-			t.Errorf("iteration %d ran %d times, expected exactly 1", i, results[i])
-		}
-	}
-}
-
-// TestForDynamic_WorksharingInParallel verifies the worksharing path: when
-// every goroutine of a parallel team calls ForDynamic, the team collectively
-// runs each iteration exactly once by claiming chunks from the shared cursor,
-// then synchronizes at the construct's implicit barrier.
-func TestForDynamic_WorksharingInParallel(t *testing.T) {
-	originalSize := PoolSize()
-	defer SetPoolSize(originalSize)
-	SetPoolSize(4)
-
-	const iterations = 1000
-	counts := make([]int64, iterations)
-	var afterLoop int64
-
-	Parallel(func(threadID int) {
-		ForDynamic(func(i int) {
-			atomic.AddInt64(&counts[i], 1)
-		}, iterations, 4)
-		atomic.AddInt64(&afterLoop, 1)
-	})
-
-	for i := 0; i < iterations; i++ {
-		if counts[i] != 1 {
-			t.Errorf("iteration %d ran %d times across the team, expected exactly 1", i, counts[i])
-		}
-	}
-	if afterLoop != int64(PoolSize()) {
-		t.Errorf("expected all %d goroutines past the loop barrier, got %d", PoolSize(), afterLoop)
-	}
-}
-
-// TestForDynamic_StandaloneSequential verifies that ForDynamic with no
-// surrounding team runs every iteration once, sequentially.
-func TestForDynamic_StandaloneSequential(t *testing.T) {
-	const iterations = 40
-	results := make([]int, iterations)
-
-	ForDynamic(func(i int) {
-		results[i] = i + 1
-	}, iterations, 5)
-
-	for i := 0; i < iterations; i++ {
-		if results[i] != i+1 {
-			t.Errorf("results[%d] = %d, expected %d", i, results[i], i+1)
-		}
-	}
-}
-
-// Sections is worksharing: standalone it runs sequentially, while the combined
-// ParallelSections provisions a team. The parallel-distribution tests therefore
-// exercise ParallelSections; a dedicated test covers the worksharing path of
-// Sections called inside an explicit Parallel region.
-
-// TestParallelSections_AllSectionsExecute verifies every section runs exactly once.
-func TestParallelSections_AllSectionsExecute(t *testing.T) {
-	const total = 6
-	counts := make([]int64, total)
-
-	sections := make([]func(), total)
-	for i := 0; i < total; i++ {
-		i := i
-		sections[i] = func() {
-			atomic.AddInt64(&counts[i], 1)
-		}
-	}
-
-	ParallelSections(sections)
-
-	for i := 0; i < total; i++ {
-		if counts[i] != 1 {
-			t.Errorf("section %d executed %d times, expected exactly 1", i, counts[i])
-		}
-	}
-}
-
-// TestParallelSections_FewerSectionsThanThreads verifies correctness when there
-// are fewer sections than team members.
-func TestParallelSections_FewerSectionsThanThreads(t *testing.T) {
-	originalSize := PoolSize()
-	defer SetPoolSize(originalSize)
-
-	SetPoolSize(8)
-	var counter int64
-
-	ParallelSections([]func(){
-		func() { atomic.AddInt64(&counter, 1) },
-		func() { atomic.AddInt64(&counter, 1) },
-	})
-
-	if counter != 2 {
-		t.Errorf("expected 2 executions, got %d", counter)
-	}
-}
-
-// TestParallelSections_MoreSectionsThanThreads verifies all sections execute
-// when there are more sections than team members.
-func TestParallelSections_MoreSectionsThanThreads(t *testing.T) {
-	originalSize := PoolSize()
-	defer SetPoolSize(originalSize)
-
-	SetPoolSize(2)
-	const total = 20
-	var counter int64
-
-	sections := make([]func(), total)
-	for i := 0; i < total; i++ {
-		sections[i] = func() { atomic.AddInt64(&counter, 1) }
-	}
-
-	ParallelSections(sections)
-
-	if counter != int64(total) {
-		t.Errorf("expected %d executions, got %d", total, counter)
-	}
-}
-
-// TestSections_WorksharingInParallel verifies the worksharing path: when every
-// goroutine of a parallel team calls Sections, each block still runs exactly
-// once across the team (not once per goroutine), and the team synchronizes at
-// the construct's implicit barrier.
-func TestSections_WorksharingInParallel(t *testing.T) {
-	originalSize := PoolSize()
-	defer SetPoolSize(originalSize)
-	SetPoolSize(4)
-
-	const total = 10
-	counts := make([]int64, total)
-	var afterSections int64
-
-	sections := make([]func(), total)
-	for i := 0; i < total; i++ {
-		i := i
-		sections[i] = func() { atomic.AddInt64(&counts[i], 1) }
-	}
-
-	Parallel(func(threadID int) {
-		Sections(sections)
-		atomic.AddInt64(&afterSections, 1)
-	})
-
-	for i := 0; i < total; i++ {
-		if counts[i] != 1 {
-			t.Errorf("section %d ran %d times across the team, expected exactly 1", i, counts[i])
-		}
-	}
-	if afterSections != int64(PoolSize()) {
-		t.Errorf("expected all %d goroutines past the sections barrier, got %d", PoolSize(), afterSections)
-	}
-}
-
-// TestSections_StandaloneSequential verifies that Sections called with no
-// surrounding team runs every block once, sequentially.
-func TestSections_StandaloneSequential(t *testing.T) {
-	var counter int64
-	Sections([]func(){
-		func() { atomic.AddInt64(&counter, 1) },
-		func() { atomic.AddInt64(&counter, 1) },
-		func() { atomic.AddInt64(&counter, 1) },
-	})
-	if counter != 3 {
-		t.Errorf("expected 3 sequential executions, got %d", counter)
-	}
-}
-
-// TestSections_EmptyList verifies an empty input returns immediately for both
-// the worksharing and combined entry points.
-func TestSections_EmptyList(t *testing.T) {
-	Sections([]func(){})
-	Sections(nil)
-	ParallelSections([]func(){})
-	ParallelSections(nil)
-}
-
-// TestParallelSections_WithClampedPoolSize verifies that every block still runs
-// after the pool size is clamped to one.
-func TestParallelSections_WithClampedPoolSize(t *testing.T) {
-	originalSize := PoolSize()
-	defer SetPoolSize(originalSize)
-
-	SetPoolSize(0)
-	var counter int64
-
-	ParallelSections([]func(){
-		func() { atomic.AddInt64(&counter, 1) },
-		func() { atomic.AddInt64(&counter, 1) },
-		func() { atomic.AddInt64(&counter, 1) },
-	})
-
-	if counter != 3 {
-		t.Errorf("expected 3 executions, got %d", counter)
-	}
-}
-
-// TestParallelSections_DifferentBodies verifies each section runs its own function.
-func TestParallelSections_DifferentBodies(t *testing.T) {
-	var (
-		ranA, ranB, ranC bool
-		mu               sync.Mutex
-	)
-
-	ParallelSections([]func(){
-		func() { mu.Lock(); ranA = true; mu.Unlock() },
-		func() { mu.Lock(); ranB = true; mu.Unlock() },
-		func() { mu.Lock(); ranC = true; mu.Unlock() },
-	})
-
-	if !ranA || !ranB || !ranC {
-		t.Errorf("expected all sections to run; got ranA=%v ranB=%v ranC=%v", ranA, ranB, ranC)
-	}
-}
-
-// TestForStaticChunked_RoundRobinDistribution verifies the block-cyclic mapping
-// of schedule(static, chunk): with a team of 2 and chunk 2 over [0,10), thread 0
-// takes chunks 0,2,4 and thread 1 takes chunks 1,3.
-func TestForStaticChunked_RoundRobinDistribution(t *testing.T) {
-	originalSize := PoolSize()
-	defer SetPoolSize(originalSize)
-	SetPoolSize(2)
-
-	var mu sync.Mutex
-	got := map[int][]int{}
-	Parallel(func(tid int) {
-		ForStaticChunked(tid, func(i int) {
-			mu.Lock()
-			got[tid] = append(got[tid], i)
-			mu.Unlock()
-		}, 10, 2)
-	})
-
-	want := map[int][]int{
-		0: {0, 1, 4, 5, 8, 9}, // chunks 0,2,4
-		1: {2, 3, 6, 7},       // chunks 1,3
-	}
-	for tid, w := range want {
-		g := got[tid]
-		sort.Ints(g)
-		if len(g) != len(w) {
-			t.Fatalf("thread %d: got %v, want %v", tid, g, w)
-		}
-		for i := range w {
-			if g[i] != w[i] {
-				t.Errorf("thread %d: got %v, want %v", tid, g, w)
-				break
+func TestBarrier_Reusable(t *testing.T) {
+	withPool(t, 4)
+	var phase atomic.Int64
+	Parallel(4, func(th *Thread) {
+		for i := 0; i < 10; i++ {
+			phase.Add(1)
+			th.Barrier()
+			// All threads must have advanced the phase before any proceeds.
+			if got := phase.Load(); got < int64((i+1)*4) {
+				t.Errorf("barrier released early: phase=%d after round %d", got, i)
 			}
+			th.Barrier()
+		}
+	})
+}
+
+func TestBarrier_DrainsRootTasks(t *testing.T) {
+	withPool(t, 4)
+	var counter atomic.Int64
+	Parallel(4, func(th *Thread) {
+		for i := 0; i < 25; i++ {
+			th.Task(func(ts *TaskScope) { counter.Add(1) })
+		}
+		th.Barrier()
+		if got := counter.Load(); got != 4*25 {
+			t.Errorf("after barrier: counter=%d, want %d", got, 4*25)
+		}
+	})
+}
+
+func TestBarrier_SingleThread(t *testing.T) {
+	Parallel(1, func(th *Thread) {
+		th.Barrier()
+		th.Barrier()
+	})
+}
+
+func TestBarrier_PanicDoesNotDeadlock(t *testing.T) {
+	withPool(t, 4)
+	r := runWithTimeout(t, 5*time.Second, "barrier panic", func() {
+		Parallel(4, func(th *Thread) {
+			if th.ID() == 2 {
+				panic("barrier-panic")
+			}
+			th.Barrier()
+		})
+	})
+	if r != "barrier-panic" {
+		t.Fatalf("recovered %v, want barrier-panic", r)
+	}
+}
+
+func TestThread_NilSafe(t *testing.T) {
+	var th *Thread
+	if th.ID() != 0 || th.NumThreads() != 1 || th.TaskScope() != nil {
+		t.Fatal("nil Thread metadata is wrong")
+	}
+	th.Barrier()
+
+	var ranges [][2]int
+	th.For(5, ScheduleDynamic, 2, false, func(s, e int) {
+		ranges = append(ranges, [2]int{s, e})
+	})
+	if len(ranges) != 1 || ranges[0] != [2]int{0, 5} {
+		t.Fatalf("nil Thread.For ranges = %v", ranges)
+	}
+
+	var sections, singles, masters atomic.Int32
+	th.Sections(false, func() { sections.Add(1) }, func() { sections.Add(1) })
+	th.Single(false, func() { singles.Add(1) })
+	th.Master(func() { masters.Add(1) })
+	if sections.Load() != 2 || singles.Load() != 1 || masters.Load() != 1 {
+		t.Fatalf("nil Thread worksharing: sections=%d singles=%d masters=%d",
+			sections.Load(), singles.Load(), masters.Load())
+	}
+
+	var tasks atomic.Int32
+	th.Task(func(ts *TaskScope) { tasks.Add(1) })
+	th.TaskIf(true, func(ts *TaskScope) { tasks.Add(1) })
+	th.Taskwait()
+	if tasks.Load() != 2 {
+		t.Fatalf("nil Thread tasks = %d, want 2", tasks.Load())
+	}
+	th.Taskloop(10, 3, false, func(s, e int) {
+		for i := s; i < e; i++ {
+			tasks.Add(1)
+		}
+	})
+	if tasks.Load() != 12 {
+		t.Fatalf("nil Thread taskloop tasks = %d, want 12", tasks.Load())
+	}
+}
+
+func runForCoverage(t *testing.T, sched Schedule, chunk int) {
+	t.Helper()
+	withPool(t, 4)
+	const iterations = 101
+	counts := make([]atomic.Int32, iterations)
+	Parallel(4, func(th *Thread) {
+		th.For(iterations, sched, chunk, false, func(start, end int) {
+			for i := start; i < end; i++ {
+				counts[i].Add(1)
+			}
+		})
+	})
+	for i := range counts {
+		if got := counts[i].Load(); got != 1 {
+			t.Fatalf("schedule=%d chunk=%d: iteration %d ran %d times", sched, chunk, i, got)
 		}
 	}
 }
 
-// TestParallelForStaticChunked_AllIterationsOnce verifies the combined construct
-// runs every iteration exactly once even when the chunk size does not divide the
-// space evenly.
-func TestParallelForStaticChunked_AllIterationsOnce(t *testing.T) {
-	const iterations = 23
-	counts := make([]int32, iterations)
-	ParallelForStaticChunked(func(i int) {
-		atomic.AddInt32(&counts[i], 1)
-	}, iterations, 4)
-	for i, c := range counts {
-		if c != 1 {
-			t.Errorf("iteration %d ran %d times, want 1", i, c)
+func TestFor_StaticBlock(t *testing.T)    { runForCoverage(t, ScheduleStatic, 0) }
+func TestFor_StaticChunked(t *testing.T)  { runForCoverage(t, ScheduleStatic, 7) }
+func TestFor_Dynamic(t *testing.T)        { runForCoverage(t, ScheduleDynamic, 1) }
+func TestFor_DynamicChunk(t *testing.T)   { runForCoverage(t, ScheduleDynamic, 5) }
+func TestFor_Guided(t *testing.T)         { runForCoverage(t, ScheduleGuided, 0) }
+func TestFor_GuidedMinChunk(t *testing.T) { runForCoverage(t, ScheduleGuided, 3) }
+
+func TestParallelIfFalseDrainsTasks(t *testing.T) {
+	var done atomic.Int32
+	ParallelIf(false, 4, func(th *Thread) {
+		th.Task(func(*TaskScope) { done.Add(1) })
+	})
+	if done.Load() != 1 {
+		t.Fatalf("ParallelIf(false) returned before its task ran: done=%d", done.Load())
+	}
+}
+
+func TestFor_ZeroAndNegativeIterationsStillBarrier(t *testing.T) {
+	withPool(t, 4)
+	var after atomic.Int32
+	Parallel(4, func(th *Thread) {
+		th.For(0, ScheduleStatic, 0, false, func(s, e int) {
+			t.Errorf("body called for zero iterations")
+		})
+		th.For(-5, ScheduleDynamic, 0, true, func(s, e int) {
+			t.Errorf("body called for negative iterations")
+		})
+		after.Add(1)
+	})
+	if after.Load() != 4 {
+		t.Fatalf("threads past zero-iteration loops = %d, want 4", after.Load())
+	}
+}
+
+func TestFor_NowaitBackToBack(t *testing.T) {
+	withPool(t, 4)
+	const rounds = 8
+	const n = 40
+	var dynamicCount, guidedCount, sectionCount, singleCount atomic.Int64
+	Parallel(4, func(th *Thread) {
+		for r := 0; r < rounds; r++ {
+			th.For(n, ScheduleDynamic, 1, true, func(s, e int) {
+				dynamicCount.Add(int64(e - s))
+			})
+			th.For(n, ScheduleGuided, 1, true, func(s, e int) {
+				guidedCount.Add(int64(e - s))
+			})
+			th.Sections(true,
+				func() { sectionCount.Add(1) },
+				func() { sectionCount.Add(1) },
+			)
+			th.Single(true, func() { singleCount.Add(1) })
+		}
+		th.Barrier()
+	})
+	if got, want := dynamicCount.Load(), int64(rounds*n); got != want {
+		t.Errorf("dynamic nowait count = %d, want %d", got, want)
+	}
+	if got, want := guidedCount.Load(), int64(rounds*n); got != want {
+		t.Errorf("guided nowait count = %d, want %d", got, want)
+	}
+	if got, want := sectionCount.Load(), int64(rounds*2); got != want {
+		t.Errorf("sections nowait count = %d, want %d", got, want)
+	}
+	if got, want := singleCount.Load(), int64(rounds); got != want {
+		t.Errorf("single nowait count = %d, want %d", got, want)
+	}
+}
+
+func TestFor_OverflowChunks(t *testing.T) {
+	withPool(t, 4)
+
+	t.Run("static-chunk-max", func(t *testing.T) {
+		var calls atomic.Int32
+		var bad atomic.Int32
+		Parallel(4, func(th *Thread) {
+			th.For(10, ScheduleStatic, math.MaxInt, false, func(s, e int) {
+				calls.Add(1)
+				if s < 0 || e < s || e > 10 {
+					bad.Add(1)
+				}
+			})
+		})
+		if calls.Load() != 1 || bad.Load() != 0 {
+			t.Fatalf("calls=%d bad=%d, want 1/0", calls.Load(), bad.Load())
+		}
+	})
+
+	t.Run("static-block-max", func(t *testing.T) {
+		var sum atomic.Uint64
+		var bad atomic.Int32
+		Parallel(4, func(th *Thread) {
+			th.For(math.MaxInt, ScheduleStatic, 0, false, func(s, e int) {
+				if s < 0 || e < s {
+					bad.Add(1)
+					return
+				}
+				sum.Add(uint64(e - s))
+			})
+		})
+		if sum.Load() != uint64(math.MaxInt) || bad.Load() != 0 {
+			t.Fatalf("sum=%d bad=%d, want %d/0", sum.Load(), bad.Load(), uint64(math.MaxInt))
+		}
+	})
+
+	for _, sched := range []Schedule{ScheduleDynamic, ScheduleGuided} {
+		t.Run("huge", func(t *testing.T) {
+			var calls atomic.Int32
+			var bad atomic.Int32
+			Parallel(4, func(th *Thread) {
+				th.For(math.MaxInt, sched, math.MaxInt, false, func(s, e int) {
+					calls.Add(1)
+					if s != 0 || e != math.MaxInt {
+						bad.Add(1)
+					}
+				})
+			})
+			if calls.Load() != 1 || bad.Load() != 0 {
+				t.Fatalf("schedule=%d calls=%d bad=%d, want 1/0", sched, calls.Load(), bad.Load())
+			}
+		})
+	}
+}
+
+func TestSections_AllOnce(t *testing.T) {
+	withPool(t, 4)
+	const total = 17
+	counts := make([]atomic.Int32, total)
+	sections := make([]func(), total)
+	for i := 0; i < total; i++ {
+		i := i
+		sections[i] = func() { counts[i].Add(1) }
+	}
+	Parallel(4, func(th *Thread) { th.Sections(false, sections...) })
+	for i := range counts {
+		if got := counts[i].Load(); got != 1 {
+			t.Fatalf("section %d ran %d times, want 1", i, got)
 		}
 	}
 }
 
-// TestForStaticChunked_StandaloneSequential verifies that, called without a team,
-// ForStaticChunked runs the whole loop in order.
-func TestForStaticChunked_StandaloneSequential(t *testing.T) {
-	var order []int
-	ForStaticChunked(0, func(i int) {
-		order = append(order, i)
-	}, 5, 2)
-	for i := 0; i < 5; i++ {
-		if order[i] != i {
-			t.Fatalf("expected sequential order, got %v", order)
-		}
+func TestSections_EmptyStillBarriers(t *testing.T) {
+	withPool(t, 4)
+	var after atomic.Int32
+	Parallel(4, func(th *Thread) {
+		th.Sections(false)
+		th.Sections(true)
+		th.Barrier()
+		after.Add(1)
+	})
+	if after.Load() != 4 {
+		t.Fatalf("threads past empty sections = %d, want 4", after.Load())
 	}
 }
 
-// TestParallelForStaticChunked_ZeroIterations verifies the no-op guard.
-func TestParallelForStaticChunked_ZeroIterations(t *testing.T) {
-	called := false
-	ParallelForStaticChunked(func(int) { called = true }, 0, 4)
-	if called {
-		t.Error("expected no calls for zero iterations")
+func TestSections_PanicDoesNotDeadlock(t *testing.T) {
+	withPool(t, 4)
+	r := runWithTimeout(t, 5*time.Second, "sections panic", func() {
+		Parallel(4, func(th *Thread) {
+			th.Sections(false, func() { panic("section") })
+		})
+	})
+	if r != "section" {
+		t.Fatalf("recovered %v, want section", r)
 	}
 }
 
-// TestForStaticChunked_InvalidChunkDefaultsToOne verifies a non-positive chunk
-// size is treated as 1, still covering the whole space exactly once.
-func TestForStaticChunked_InvalidChunkDefaultsToOne(t *testing.T) {
-	const iterations = 8
-	counts := make([]int32, iterations)
-	ParallelForStaticChunked(func(i int) {
-		atomic.AddInt32(&counts[i], 1)
-	}, iterations, 0)
-	for i, c := range counts {
-		if c != 1 {
-			t.Errorf("iteration %d ran %d times, want 1", i, c)
+func TestSingle_ExactlyOnceAndNowait(t *testing.T) {
+	withPool(t, 4)
+	var withBarrier, withNowait atomic.Int64
+	Parallel(4, func(th *Thread) {
+		th.Single(false, func() { withBarrier.Add(1) })
+		th.Single(true, func() { withNowait.Add(1) })
+		th.Barrier()
+	})
+	if withBarrier.Load() != 1 {
+		t.Fatalf("Single(false) ran %d times, want 1", withBarrier.Load())
+	}
+	if withNowait.Load() != 1 {
+		t.Fatalf("Single(true) ran %d times, want 1", withNowait.Load())
+	}
+}
+
+func TestSingle_PanicDoesNotDeadlock(t *testing.T) {
+	withPool(t, 4)
+	r := runWithTimeout(t, 5*time.Second, "single panic", func() {
+		Parallel(4, func(th *Thread) {
+			th.Single(false, func() { panic("single") })
+		})
+	})
+	if r != "single" {
+		t.Fatalf("recovered %v, want single", r)
+	}
+}
+
+func TestMaster_OnlyThreadZero(t *testing.T) {
+	withPool(t, 4)
+	var masterCount atomic.Int32
+	var bad atomic.Int32
+	Parallel(4, func(th *Thread) {
+		th.Master(func() {
+			masterCount.Add(1)
+			if th.ID() != 0 {
+				bad.Add(1)
+			}
+		})
+	})
+	if masterCount.Load() != 1 || bad.Load() != 0 {
+		t.Fatalf("master count=%d bad=%d, want 1/0", masterCount.Load(), bad.Load())
+	}
+}
+
+func TestCritical_DifferentNamesRunInParallel(t *testing.T) {
+	withPool(t, 2)
+	enteredA := make(chan struct{})
+	enteredB := make(chan struct{})
+	r := runWithTimeout(t, 5*time.Second, "critical names", func() {
+		Parallel(2, func(th *Thread) {
+			switch th.ID() {
+			case 0:
+				Critical("A", func() {
+					close(enteredA)
+					<-enteredB
+				})
+			case 1:
+				Critical("B", func() {
+					close(enteredB)
+					<-enteredA
+				})
+			}
+		})
+	})
+	if r != nil {
+		t.Fatalf("different critical names blocked each other: %v", r)
+	}
+}
+
+func TestCritical_AnonymousMutualExclusion(t *testing.T) {
+	withPool(t, 4)
+	counter := 0 // deliberately non-atomic
+	const perThread = 500
+	Parallel(4, func(th *Thread) {
+		for i := 0; i < perThread; i++ {
+			Critical("", func() { counter++ })
 		}
+	})
+	if counter != 4*perThread {
+		t.Fatalf("anonymous critical counter=%d, want %d", counter, 4*perThread)
+	}
+}
+
+func TestCritical_NamedMutualExclusion(t *testing.T) {
+	withPool(t, 4)
+	counter := 0
+	const perThread = 500
+	Parallel(4, func(th *Thread) {
+		for i := 0; i < perThread; i++ {
+			Critical("shared", func() { counter++ })
+		}
+	})
+	if counter != 4*perThread {
+		t.Fatalf("named critical counter=%d, want %d", counter, 4*perThread)
+	}
+}
+
+func TestCritical_PanicReleasesLock(t *testing.T) {
+	func() {
+		defer func() { _ = recover() }()
+		Critical("panic-lock", func() { panic("x") })
+	}()
+	done := false
+	Critical("panic-lock", func() { done = true })
+	if !done {
+		t.Fatal("critical lock was not released after panic")
+	}
+}
+
+func TestThread_TaskwaitInsideParallel(t *testing.T) {
+	withPool(t, 4)
+	var flags [4]atomic.Int32
+	Parallel(4, func(th *Thread) {
+		id := th.ID()
+		th.Task(func(ts *TaskScope) {
+			time.Sleep(time.Millisecond)
+			flags[id].Store(1)
+		})
+		th.Taskwait()
+		if flags[id].Load() != 1 {
+			t.Errorf("thread %d: Taskwait returned before its task ran", id)
+		}
+	})
+}
+
+func TestThread_TaskgroupNestedOnSameGoroutine(t *testing.T) {
+	withPool(t, 4)
+	var outer, inner atomic.Int64
+	Parallel(2, func(th *Thread) {
+		th.Taskgroup(func(g *TaskScope) {
+			g.Task(func(ts *TaskScope) {
+				ts.Taskgroup(func(gg *TaskScope) {
+					gg.Task(func(*TaskScope) { inner.Add(1) })
+				})
+				outer.Add(1)
+			})
+		})
+		// A subsequent task after the nested groups must still run to completion.
+		th.Taskgroup(func(g *TaskScope) {
+			g.Task(func(*TaskScope) { outer.Add(1) })
+		})
+	})
+	if outer.Load() != 4 || inner.Load() != 2 {
+		t.Fatalf("outer=%d inner=%d, want 4/2", outer.Load(), inner.Load())
+	}
+}
+
+func TestParallel_RootTasksDrained(t *testing.T) {
+	withPool(t, 4)
+	var counter atomic.Int64
+	Parallel(4, func(th *Thread) {
+		for i := 0; i < 100; i++ {
+			th.Task(func(ts *TaskScope) {
+				ts.Task(func(*TaskScope) { counter.Add(1) })
+				counter.Add(1)
+			})
+		}
+	})
+	if got, want := counter.Load(), int64(4*100*2); got != want {
+		t.Fatalf("root task drain: counter=%d, want %d", got, want)
+	}
+}
+
+func TestCritical_ConcurrentNamedIndependent(t *testing.T) {
+	withPool(t, 4)
+	var a, b atomic.Int64
+	var wg sync.WaitGroup
+	for i := 0; i < 4; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for j := 0; j < 100; j++ {
+				Critical("alpha", func() { a.Add(1) })
+				Critical("beta", func() { b.Add(1) })
+			}
+		}()
+	}
+	wg.Wait()
+	if a.Load() != 400 || b.Load() != 400 {
+		t.Fatalf("a=%d b=%d, want 400 each", a.Load(), b.Load())
 	}
 }

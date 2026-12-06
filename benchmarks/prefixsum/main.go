@@ -100,6 +100,7 @@ func phasesGompher(data []int) int {
 			data[0] = -999
 		}
 		//gompher barrier
+
 		//gompher for
 		for i := 0; i < len(data); i++ {
 			data[i] += 1

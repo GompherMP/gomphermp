@@ -1,406 +1,321 @@
 package runtime
 
 import (
+	"math"
+	"math/rand"
+	"sort"
 	"sync/atomic"
 	"testing"
 	"time"
 )
 
-// TestTask_BodyExecutes verifies that Task executes its body.
-func TestTask_BodyExecutes(t *testing.T) {
-	var executed int64
-
-	Taskgroup(func() {
-		Task(func() {
-			atomic.StoreInt64(&executed, 1)
-		})
+func TestTaskgroup_TopLevelWaits(t *testing.T) {
+	var counter atomic.Int64
+	Taskgroup(func(ts *TaskScope) {
+		for i := 0; i < 64; i++ {
+			ts.Task(func(*TaskScope) { counter.Add(1) })
+		}
 	})
-
-	if atomic.LoadInt64(&executed) != 1 {
-		t.Error("Task body did not execute")
+	if got := counter.Load(); got != 64 {
+		t.Fatalf("counter=%d, want 64", got)
 	}
 }
 
-// TestTask_IsAsync verifies that Task returns immediately without waiting for body to finish.
-func TestTask_IsAsync(t *testing.T) {
-	blocker := make(chan struct{})
-	returned := make(chan struct{})
+func TestTask_ReturnsAsynchronously(t *testing.T) {
+	root := NewTaskScope()
+	release := make(chan struct{})
+	root.Task(func(*TaskScope) { <-release })
+	close(release)
+	root.waitSubtree()
+}
 
-	go func() {
-		Taskgroup(func() {
-			Task(func() { <-blocker })
-			close(returned)
+func TestTaskwait_WaitsDirectChildren(t *testing.T) {
+	root := NewTaskScope()
+	var flags [5]atomic.Int32
+	for i := 0; i < 5; i++ {
+		i := i
+		root.Task(func(*TaskScope) {
+			time.Sleep(time.Millisecond)
+			flags[i].Store(1)
 		})
-	}()
-
-	select {
-	case <-returned:
-		// Task() returned before body finished - correct
-	case <-time.After(200 * time.Millisecond):
-		t.Fatal("Task() blocked the caller instead of returning immediately")
 	}
-
-	close(blocker)
+	root.Taskwait()
+	for i := range flags {
+		if flags[i].Load() != 1 {
+			t.Fatalf("child %d not finished after Taskwait", i)
+		}
+	}
+	root.waitSubtree()
 }
 
-// TestTask_MultipleTasksExecute verifies that multiple tasks all run to completion.
-func TestTask_MultipleTasksExecute(t *testing.T) {
-	const n = 20
-	var counter int64
+func TestTaskwait_PrunesCompletedChildren(t *testing.T) {
+	root := NewTaskScope()
+	for i := 0; i < 2000; i++ {
+		root.Task(func(*TaskScope) {})
+		root.Taskwait()
+	}
+	root.mu.Lock()
+	remaining := len(root.children)
+	root.mu.Unlock()
+	if remaining > 2 {
+		t.Fatalf("scope retained %d completed children, want near zero", remaining)
+	}
+}
 
-	Taskgroup(func() {
-		for i := 0; i < n; i++ {
-			Task(func() {
-				atomic.AddInt64(&counter, 1)
+func TestTaskgroup_NestedSubtree(t *testing.T) {
+	var deep atomic.Int64
+	Taskgroup(func(ts *TaskScope) {
+		ts.Task(func(ts2 *TaskScope) {
+			ts2.Task(func(ts3 *TaskScope) {
+				ts3.Task(func(*TaskScope) { deep.Add(1) })
 			})
-		}
+		})
 	})
-
-	if atomic.LoadInt64(&counter) != n {
-		t.Errorf("expected %d tasks to execute, got %d", n, counter)
+	if deep.Load() != 1 {
+		t.Fatalf("deep task ran %d times, want 1", deep.Load())
 	}
 }
 
-// TestTaskwait_WaitsForDirectChildren verifies Taskwait blocks until all direct
-// child tasks have completed.
-func TestTaskwait_WaitsForDirectChildren(t *testing.T) {
-	var result int64
-
-	Taskgroup(func() {
-		Task(func() {
-			time.Sleep(20 * time.Millisecond)
-			atomic.StoreInt64(&result, 1)
+func TestTaskgroup_NestedOnSameGoroutineThenMoreTasks(t *testing.T) {
+	var inner, after atomic.Int64
+	Taskgroup(func(ts *TaskScope) {
+		ts.Taskgroup(func(g *TaskScope) {
+			g.Task(func(*TaskScope) { inner.Add(1) })
 		})
-
-		Taskwait()
-
-		if atomic.LoadInt64(&result) != 1 {
-			t.Error("Taskwait returned before child task completed")
+		if inner.Load() != 1 {
+			t.Errorf("inner group returned before its task completed")
 		}
+		ts.Task(func(*TaskScope) { after.Add(1) })
 	})
+	if after.Load() != 1 {
+		t.Fatalf("task after nested group ran %d times, want 1", after.Load())
+	}
 }
 
-// TestTaskwait_MultipleChildren verifies Taskwait blocks until all direct
-// child tasks have completed, not just the first one.
-func TestTaskwait_MultipleChildren(t *testing.T) {
-	const n = 5
-	results := make([]int64, n)
+func TestTaskgroup_RecursiveFibonacci(t *testing.T) {
+	withPool(t, 4)
 
-	Taskgroup(func() {
-		for i := 0; i < n; i++ {
-			i := i
-			Task(func() {
-				time.Sleep(10 * time.Millisecond)
-				atomic.StoreInt64(&results[i], 1)
-			})
+	var fib func(ts *TaskScope, n int) int
+	fib = func(ts *TaskScope, n int) int {
+		if n < 2 {
+			return n
 		}
+		var a, b int
+		ts.Taskgroup(func(g *TaskScope) {
+			g.Task(func(c *TaskScope) { a = fib(c, n-1) })
+			g.Task(func(c *TaskScope) { b = fib(c, n-2) })
+		})
+		return a + b
+	}
 
-		Taskwait()
+	result := runWithTimeout(t, 20*time.Second, "recursive fib", func() {
+		root := NewTaskScope()
+		got := fib(root, 18)
+		root.waitSubtree()
+		if got != 2584 {
+			t.Errorf("fib(18)=%d, want 2584", got)
+		}
+	})
+	if result != nil {
+		t.Fatalf("recursive fib panicked: %v", result)
+	}
+}
 
-		for i := 0; i < n; i++ {
-			if atomic.LoadInt64(&results[i]) != 1 {
-				t.Errorf("child %d not done after Taskwait", i)
+func TestTaskgroup_RecursiveMergeSort(t *testing.T) {
+	withPool(t, 4)
+
+	var ms func(ts *TaskScope, a []int, lo, hi int)
+	ms = func(ts *TaskScope, a []int, lo, hi int) {
+		if hi-lo <= 64 {
+			sort.Ints(a[lo:hi])
+			return
+		}
+		mid := (lo + hi) / 2
+		ts.Taskgroup(func(g *TaskScope) {
+			g.Task(func(c *TaskScope) { ms(c, a, lo, mid) })
+			g.Task(func(c *TaskScope) { ms(c, a, mid, hi) })
+		})
+		// merge
+		tmp := make([]int, 0, hi-lo)
+		i, j := lo, mid
+		for i < mid && j < hi {
+			if a[i] <= a[j] {
+				tmp = append(tmp, a[i])
+				i++
+			} else {
+				tmp = append(tmp, a[j])
+				j++
 			}
 		}
-	})
-}
+		tmp = append(tmp, a[i:mid]...)
+		tmp = append(tmp, a[j:hi]...)
+		copy(a[lo:hi], tmp)
+	}
 
-// TestTaskwait_NoopOutsideTask verifies Taskwait does not block when called
-// outside any task context.
-func TestTaskwait_NoopOutsideTask(t *testing.T) {
-	done := make(chan struct{})
+	data := make([]int, 4096)
+	r := rand.New(rand.NewSource(7))
+	for i := range data {
+		data[i] = r.Intn(100000)
+	}
+	want := append([]int(nil), data...)
+	sort.Ints(want)
 
-	go func() {
-		Taskwait()
-		close(done)
-	}()
+	root := NewTaskScope()
+	ms(root, data, 0, len(data))
+	root.waitSubtree()
 
-	select {
-	case <-done:
-		// Returned immediately - correct
-	case <-time.After(200 * time.Millisecond):
-		t.Fatal("Taskwait blocked outside task context")
+	for i := range want {
+		if data[i] != want[i] {
+			t.Fatalf("merge sort mismatch at %d: got %d want %d", i, data[i], want[i])
+		}
 	}
 }
 
-// TestTaskgroup_WaitsFullSubtree verifies Taskgroup waits for all descendants,
-// including tasks spawned by tasks at any nesting depth.
-func TestTaskgroup_WaitsFullSubtree(t *testing.T) {
-	var deepResult int64
-
-	Taskgroup(func() {
-		Task(func() {
-			Task(func() {
-				Task(func() {
-					time.Sleep(20 * time.Millisecond)
-					atomic.StoreInt64(&deepResult, 77)
-				})
-			})
+func TestTaskgroup_PanicPropagates(t *testing.T) {
+	var siblingRan atomic.Int32
+	r := runWithTimeout(t, 5*time.Second, "taskgroup panic", func() {
+		Taskgroup(func(ts *TaskScope) {
+			ts.Task(func(*TaskScope) { panic("task-boom") })
+			ts.Task(func(*TaskScope) { siblingRan.Add(1) })
 		})
 	})
-
-	if atomic.LoadInt64(&deepResult) != 77 {
-		t.Error("Taskgroup returned before deeply nested task completed")
+	if r != "task-boom" {
+		t.Fatalf("recovered %v, want task-boom", r)
+	}
+	if siblingRan.Load() != 1 {
+		t.Fatalf("sibling task did not run after a peer panicked")
 	}
 }
 
-// TestTaskgroup_GrandchildrenIncluded verifies Taskgroup waits for grandchildren
-// while Taskwait would not have.
-func TestTaskgroup_GrandchildrenIncluded(t *testing.T) {
-	const tasks = 10
-	var counter int64
+func TestTask_PanicInsideParallel(t *testing.T) {
+	withPool(t, 4)
+	r := runWithTimeout(t, 5*time.Second, "task panic in parallel", func() {
+		Parallel(4, func(th *Thread) {
+			th.Task(func(*TaskScope) { panic("task-in-team") })
+			th.Barrier()
+		})
+	})
+	if r != "task-in-team" {
+		t.Fatalf("recovered %v, want task-in-team", r)
+	}
+}
 
-	Taskgroup(func() {
-		for i := 0; i < tasks; i++ {
-			Task(func() {
-				Task(func() {
-					atomic.AddInt64(&counter, 1)
-				})
-			})
+func TestTaskIf(t *testing.T) {
+	var ran atomic.Int32
+	root := NewTaskScope()
+	root.TaskIf(false, func(ts *TaskScope) {
+		ran.Add(1)
+		if ts == nil {
+			t.Errorf("TaskIf passed nil scope")
 		}
 	})
+	if ran.Load() != 1 {
+		t.Fatalf("TaskIf(false) ran %d times synchronously, want 1", ran.Load())
+	}
 
-	if atomic.LoadInt64(&counter) != tasks {
-		t.Errorf("expected %d grandchildren to complete, got counter=%d", tasks, counter)
+	root.TaskIf(true, func(*TaskScope) { ran.Add(1) })
+	root.Taskwait()
+	if ran.Load() != 2 {
+		t.Fatalf("TaskIf(true) total runs=%d, want 2", ran.Load())
+	}
+	root.waitSubtree()
+}
+
+func TestTaskWithDependIfFalseRunsSynchronously(t *testing.T) {
+	var ran atomic.Int32
+	root := NewTaskScope()
+	root.TaskWithDependIf(false, nil, func(*TaskScope) { ran.Add(1) })
+	if ran.Load() != 1 {
+		t.Fatalf("TaskWithDependIf(false) ran %d times synchronously, want 1", ran.Load())
 	}
 }
 
-// TestTaskloop_AllIterationsExecute verifies every index in [0, iterations) runs exactly once.
-func TestTaskloop_AllIterationsExecute(t *testing.T) {
-	const iterations = 50
-	results := make([]int64, iterations)
-
-	Taskgroup(func() {
-		Taskloop(func(i int) {
-			atomic.AddInt64(&results[i], 1)
-		}, iterations, 1)
-	})
-
-	for i := 0; i < iterations; i++ {
-		if results[i] != 1 {
-			t.Errorf("iteration %d executed %d times, expected exactly 1", i, results[i])
+func TestTaskloop_ImplicitGroupWaits(t *testing.T) {
+	var done atomic.Int64
+	Taskgroup(func(ts *TaskScope) {
+		ts.Taskloop(100, 7, false, func(start, end int) {
+			done.Add(int64(end - start))
+		})
+		if got := done.Load(); got != 100 {
+			t.Errorf("implicit taskloop group returned with done=%d, want 100", got)
 		}
-	}
+	})
 }
 
-// TestTaskloop_CorrectIterationValues verifies each iteration receives its correct index.
-func TestTaskloop_CorrectIterationValues(t *testing.T) {
-	const iterations = 30
-	results := make([]int, iterations)
-
-	Taskgroup(func() {
-		Taskloop(func(i int) {
-			results[i] = i * i
-		}, iterations, 5)
-	})
-
-	for i := 0; i < iterations; i++ {
-		if results[i] != i*i {
-			t.Errorf("results[%d] = %d, expected %d", i, results[i], i*i)
+func TestTaskloop_NogroupRequiresWait(t *testing.T) {
+	var done atomic.Int64
+	Taskgroup(func(ts *TaskScope) {
+		ts.Taskloop(100, 7, true, func(start, end int) {
+			done.Add(int64(end - start))
+		})
+		ts.Taskwait()
+		if got := done.Load(); got != 100 {
+			t.Errorf("taskloop after Taskwait done=%d, want 100", got)
 		}
-	}
-}
-
-// TestTaskloop_NegativeIterations verifies Taskloop is a no-op for negative iterations.
-func TestTaskloop_NegativeIterations(t *testing.T) {
-	var counter int64
-
-	Taskgroup(func() {
-		Taskloop(func(i int) {
-			atomic.AddInt64(&counter, 1)
-		}, -10, 1)
 	})
-
-	if counter != 0 {
-		t.Errorf("expected 0 iterations for negative input, got %d", counter)
-	}
 }
 
-// TestTaskloop_ZeroIterations verifies Taskloop is a no-op for zero iterations.
-func TestTaskloop_ZeroIterations(t *testing.T) {
-	var counter int64
-
-	Taskgroup(func() {
-		Taskloop(func(i int) {
-			atomic.AddInt64(&counter, 1)
-		}, 0, 1)
+func TestTaskloop_OverflowGuard(t *testing.T) {
+	var calls, bad atomic.Int32
+	Taskgroup(func(ts *TaskScope) {
+		ts.Taskloop(math.MaxInt, math.MaxInt, false, func(start, end int) {
+			calls.Add(1)
+			if start != 0 || end != math.MaxInt {
+				bad.Add(1)
+			}
+		})
 	})
-
-	if counter != 0 {
-		t.Errorf("expected 0 iterations, got %d", counter)
+	if calls.Load() != 1 || bad.Load() != 0 {
+		t.Fatalf("calls=%d bad=%d, want 1/0", calls.Load(), bad.Load())
 	}
 }
 
-// TestTaskloop_InvalidGrainsize verifies grainsize <= 0 defaults to 1.
 func TestTaskloop_InvalidGrainsize(t *testing.T) {
-	const iterations = 10
-
-	for _, gs := range []int{0, -1, -5} {
-		results := make([]int64, iterations)
-
-		Taskgroup(func() {
-			Taskloop(func(i int) {
-				atomic.AddInt64(&results[i], 1)
-			}, iterations, gs)
+	for _, grainsize := range []int{0, -1, -100} {
+		var count atomic.Int64
+		Taskgroup(func(ts *TaskScope) {
+			ts.Taskloop(10, grainsize, false, func(start, end int) {
+				count.Add(int64(end - start))
+			})
 		})
-
-		for i := 0; i < iterations; i++ {
-			if results[i] != 1 {
-				t.Errorf("grainsize=%d: iteration %d ran %d times, expected 1", gs, i, results[i])
-			}
+		if count.Load() != 10 {
+			t.Fatalf("grainsize=%d count=%d, want 10", grainsize, count.Load())
 		}
 	}
 }
 
-// TestTaskloop_GrainsizeLargerThanIterations verifies a single task handles all
-// iterations when grainsize exceeds the iteration count.
-func TestTaskloop_GrainsizeLargerThanIterations(t *testing.T) {
-	const iterations = 5
-	var counter int64
+func TestTask_BoundedWorkerCount(t *testing.T) {
+	withPool(t, 4)
 
-	Taskgroup(func() {
-		Taskloop(func(i int) {
-			atomic.AddInt64(&counter, 1)
-		}, iterations, 1000)
-	})
-
-	if counter != iterations {
-		t.Errorf("expected %d iterations, got %d", iterations, counter)
-	}
-}
-
-// TestTaskloop_SingleIteration verifies that a single-iteration Taskloop executes
-// exactly once and delivers index 0 to the body.
-func TestTaskloop_SingleIteration(t *testing.T) {
-	var counter int64
-	var receivedIndex int64
-
-	Taskgroup(func() {
-		Taskloop(func(i int) {
-			atomic.AddInt64(&counter, 1)
-			atomic.StoreInt64(&receivedIndex, int64(i))
-		}, 1, 1)
-	})
-
-	if counter != 1 {
-		t.Errorf("expected exactly 1 iteration, got %d", counter)
-	}
-	if receivedIndex != 0 {
-		t.Errorf("expected index 0, got %d", receivedIndex)
-	}
-}
-
-// TestTask_OutsideTaskContext verifies Task can be called outside any Taskgroup.
-// The spawned goroutine must still execute even with no parent task context.
-func TestTask_OutsideTaskContext(t *testing.T) {
-	done := make(chan struct{})
-
-	Task(func() {
-		close(done)
-	})
-
-	select {
-	case <-done:
-	case <-time.After(200 * time.Millisecond):
-		t.Fatal("Task body did not execute when called outside a task context")
-	}
-}
-
-// TestTaskwait_DoesNotWaitGrandchildren verifies that Taskwait returns as soon
-// as direct children are done, even if their children (grandchildren) are still
-// running. Designed as a deadlock trap: if Taskwait mistakenly waited for the
-// grandchild, unblock would never be closed and the test would hang.
-func TestTaskwait_DoesNotWaitGrandchildren(t *testing.T) {
-	grandchildSubmitted := make(chan struct{})
-	unblock := make(chan struct{})
-	done := make(chan struct{})
-
-	go func() {
-		defer close(done)
-		Taskgroup(func() {
-			Task(func() {
-				Task(func() { <-unblock }) // grandchild blocks indefinitely
-				close(grandchildSubmitted) // signal: grandchild is live
-			})
-			<-grandchildSubmitted // ensure grandchild submitted before Taskwait
-			Taskwait()            // must return once the direct child is done
-			close(unblock)        // only reachable if Taskwait did not wait for grandchild
-		})
-	}()
-
-	select {
-	case <-done:
-	case <-time.After(500 * time.Millisecond):
-		t.Fatal("deadlock: Taskwait likely waited for grandchildren instead of direct children only")
-	}
-}
-
-// TestTaskgroup_Nested verifies that a Taskgroup invoked inside a Task waits
-// for its own subtasks before returning, so the outer task can observe the
-// inner results immediately after the inner Taskgroup call.
-func TestTaskgroup_Nested(t *testing.T) {
-	var innerResult, outerResult int64
-
-	Taskgroup(func() {
-		Task(func() {
-			Taskgroup(func() {
-				Task(func() {
-					time.Sleep(10 * time.Millisecond)
-					atomic.StoreInt64(&innerResult, 1)
-				})
-			})
-			// Inner Taskgroup has returned, so innerResult must be 1.
-			atomic.StoreInt64(&outerResult, atomic.LoadInt64(&innerResult))
-		})
-	})
-
-	if atomic.LoadInt64(&innerResult) != 1 {
-		t.Error("inner task did not complete before inner Taskgroup returned")
-	}
-	if atomic.LoadInt64(&outerResult) != 1 {
-		t.Error("outer task did not observe inner result after inner Taskgroup")
-	}
-}
-
-// TestTaskgroup_NoDeadlock verifies Taskgroup completes in finite time when
-// spawning a large number of tasks.
-func TestTaskgroup_NoDeadlock(t *testing.T) {
-	done := make(chan struct{})
-
-	go func() {
-		defer close(done)
-		Taskgroup(func() {
-			for i := 0; i < 100; i++ {
-				Task(func() {})
-			}
-		})
-	}()
-
-	select {
-	case <-done:
-	case <-time.After(2 * time.Second):
-		t.Fatal("Taskgroup deadlocked with 100 concurrent tasks")
-	}
-}
-
-// TestTask_StressNoRace spawns 1000 tasks, each incrementing a dedicated slot,
-// and verifies every slot is incremented exactly once with no data races.
-func TestTask_StressNoRace(t *testing.T) {
-	const n = 1000
-	results := make([]int64, n)
-
-	Taskgroup(func() {
-		for i := 0; i < n; i++ {
-			i := i
-			Task(func() {
-				atomic.AddInt64(&results[i], 1)
-			})
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		taskScheduler.mu.Lock()
+		w := taskScheduler.workers
+		taskScheduler.mu.Unlock()
+		if w <= PoolSize() {
+			break
 		}
-	})
+		time.Sleep(time.Millisecond)
+	}
 
-	for i := 0; i < n; i++ {
-		if results[i] != 1 {
-			t.Errorf("task %d ran %d times, expected exactly 1", i, results[i])
-		}
+	var count atomic.Int64
+	Taskgroup(func(ts *TaskScope) {
+		ts.Taskloop(10000, 1, false, func(start, end int) {
+			count.Add(int64(end - start))
+		})
+	})
+	if count.Load() != 10000 {
+		t.Fatalf("count=%d, want 10000", count.Load())
+	}
+
+	taskScheduler.mu.Lock()
+	workers := taskScheduler.workers
+	queued := len(taskScheduler.queue) - taskScheduler.head
+	taskScheduler.mu.Unlock()
+	if workers > PoolSize() {
+		t.Fatalf("task workers=%d exceeds PoolSize=%d", workers, PoolSize())
+	}
+	if queued != 0 {
+		t.Fatalf("ready queue still holds %d tasks", queued)
 	}
 }

@@ -1,14 +1,24 @@
 package transformer
 
-import "github.com/gomphermp/gomphermp/internal/parser"
+import (
+	"fmt"
+	"go/ast"
 
-// transformCritical rewrites a //gompher critical directive into a
-// runtime.Critical(name, func() { body }) call. The lock name (empty for
-// the anonymous variant) is passed as the first argument.
-func transformCritical(file *parser.ParseResult, d parser.CriticalDirective) error {
-	return transformBlockDirective(
-		file, d.Node, d.Pos, d.Line,
-		"Critical",
-		buildStringLit(d.Name),
-	)
+	"github.com/gomphermp/gomphermp/internal/parser"
+)
+
+// transformCritical rewrites //gompher critical [ (name) ] into a runtime
+// Critical call. The name selects the lock; empty means the anonymous lock.
+func (c *fileContext) transformCritical(p *directivePlan) error {
+	d, ok := p.dir.(parser.CriticalDirective)
+	if !ok {
+		return fmt.Errorf("line %d: expected critical directive", p.line)
+	}
+	body, ok := d.Node.(*ast.BlockStmt)
+	if !ok {
+		return fmt.Errorf("line %d: critical requires a block, got %T", p.line, d.Node)
+	}
+
+	call := buildRuntimeCall(c.runtimeName, "Critical", stringLit(d.Name), buildClosure(body))
+	return c.replacePlan(p, call)
 }

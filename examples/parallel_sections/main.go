@@ -1,3 +1,6 @@
+// Demonstrates parallel sections: three independent media jobs run at the same
+// time, each section runs exactly once, and the results are reported in a fixed
+// order after the construct completes.
 package main
 
 import (
@@ -5,19 +8,25 @@ import (
 	"time"
 )
 
+var (
+	videoReady     bool
+	audioReady     bool
+	subtitlesReady bool
+)
+
 func decodeVideo() {
 	time.Sleep(40 * time.Millisecond)
-	fmt.Println("video decoded")
+	videoReady = true
 }
 
 func decodeAudio() {
 	time.Sleep(20 * time.Millisecond)
-	fmt.Println("audio decoded")
+	audioReady = true
 }
 
 func loadSubtitles() {
 	time.Sleep(10 * time.Millisecond)
-	fmt.Println("subtitles loaded")
+	subtitlesReady = true
 }
 
 func main() {
@@ -39,5 +48,8 @@ func main() {
 		}
 	}
 
+	fmt.Println("video ready:    ", videoReady)
+	fmt.Println("audio ready:    ", audioReady)
+	fmt.Println("subtitles ready:", subtitlesReady)
 	fmt.Println("all media ready")
 }

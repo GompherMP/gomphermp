@@ -3,109 +3,114 @@ package transformer
 import (
 	"fmt"
 	"go/ast"
-	"go/token"
 
 	"github.com/gomphermp/gomphermp/internal/parser"
 )
 
-// transformSections rewrites a //gompher sections block and its nested //gompher
-// section blocks into one runtime.Sections call - one func() closure per section,
-// distributed across the enclosing parallel team.
-func transformSections(result *parser.ParseResult, d parser.SectionsDirective) error {
-	return transformSectionsConstruct(result, d.Node, d.Pos, d.Line, d.Clauses, "Sections")
-}
-
-// transformParallelSections rewrites a //gompher parallel sections block into a
-// runtime.ParallelSections call: the combined construct that provisions a team
-// and distributes the section blocks across it in one step.
-func transformParallelSections(result *parser.ParseResult, d parser.ParallelSectionsDirective) error {
-	return transformSectionsConstruct(result, d.Node, d.Pos, d.Line, d.Clauses, "ParallelSections")
-}
-
-// transformSectionsConstruct is the shared rewrite for sections and parallel
-// sections: each section body becomes one func() element of the []func() passed
-// to runtimeFunc. Data-sharing clauses are applied per section: private/
-// firstprivate shadow the variable in each closure (firstprivate captured once
-// before the call); reduction folds a per-section private copy back under a
-// critical section; lastprivate is private in every section and written back
-// from the lexically last one.
-func transformSectionsConstruct(result *parser.ParseResult, node ast.Node, dirPos token.Pos, line int, clauses []parser.Clause, runtimeFunc string) error {
-	outer, ok := node.(*ast.BlockStmt)
-	if !ok {
-		return fmt.Errorf("%s at line %d: expected *ast.BlockStmt, got %T", runtimeFunc, line, node)
+// transformSections rewrites //gompher sections (parallelSections=false) or
+// //gompher parallel sections (parallelSections=true).
+func (c *fileContext) transformSections(p *directivePlan, parallelSections bool) error {
+	var outer *ast.BlockStmt
+	switch d := p.dir.(type) {
+	case parser.SectionsDirective:
+		outer, _ = d.Node.(*ast.BlockStmt)
+	case parser.ParallelSectionsDirective:
+		outer, _ = d.Node.(*ast.BlockStmt)
+	}
+	if outer == nil {
+		return fmt.Errorf("line %d: sections directive requires a block", p.line)
+	}
+	if !parallelSections && p.enclosingThreadVar == "" {
+		return fmt.Errorf("line %d: //gompher sections must appear inside a //gompher parallel region", p.line)
 	}
 
-	cd, err := gatherSectionClauses(result, clauses, dirPos)
+	blocks := c.sectionBlocks(p, outer)
+	if len(blocks) == 0 {
+		return fmt.Errorf("line %d: sections directive has no section blocks", p.line)
+	}
+
+	data, err := c.gatherDataClauses(p)
 	if err != nil {
-		return fmt.Errorf("%s at line %d: %w", runtimeFunc, line, err)
+		return fmt.Errorf("line %d: %w", p.line, err)
 	}
 
-	// Collect the inner blocks the parser tagged as sections, in source order.
-	// Matching by pointer against the parsed SectionDirective nodes ensures we
-	// only wrap genuine sections belonging to this construct.
+	closures := make([]ast.Expr, len(blocks))
+	for i, block := range blocks {
+		stmts := data.regionDecls(true)
+		stmts = append(stmts, block.List...)
+		stmts = append(stmts, data.combines(c.mutexName(p.id))...)
+		if i == len(blocks)-1 {
+			stmts = append(stmts, data.lastprivateWriteback(nil)...)
+		} else {
+			stmts = append(stmts, data.lastprivateBlankUses()...)
+		}
+		closures[i] = buildClosure(&ast.BlockStmt{List: stmts})
+	}
+
+	hasReduction := len(data.reductions) > 0
+	prefix := data.captures()
+
+	if parallelSections {
+		sectionArgs := append([]ast.Expr{boolLit(false)}, closures...)
+		threadStmts := []ast.Stmt{methodStmt(ident(p.threadVar), "Sections", sectionArgs...)}
+		threadClosure := buildClosureWithParams(
+			&ast.BlockStmt{List: threadStmts},
+			ident(p.threadVar), buildThreadType(c.runtimeName),
+		)
+
+		numThreads := ast.Expr(intLit(0))
+		if nt, ok := findNumThreads(directiveClauses(p.dir)); ok {
+			numThreads = conversion(ident("int"), nt.Expr)
+		}
+
+		var call ast.Expr
+		if ifClause, ok := findIf(directiveClauses(p.dir)); ok {
+			if p.enclosingThreadVar != "" {
+				call = methodCall(ident(p.enclosingThreadVar), "ParallelIf", ifClause.Expr, numThreads, threadClosure)
+			} else {
+				call = buildRuntimeCallExpr(c.runtimeName, "ParallelIf", ifClause.Expr, numThreads, threadClosure)
+			}
+		} else if p.enclosingThreadVar != "" {
+			call = methodCall(ident(p.enclosingThreadVar), "Parallel", numThreads, threadClosure)
+		} else {
+			call = buildRuntimeCallExpr(c.runtimeName, "Parallel", numThreads, threadClosure)
+		}
+
+		stmts := append(prefix, exprStmt(call))
+		return c.replacePlanWithBlock(p, stmts)
+	}
+
+	// Bare sections: the enclosing parallel already provides the team.
+	userNowait := hasNowait(directiveClauses(p.dir))
+	nowaitArg := userNowait || hasReduction
+	sectionArgs := append([]ast.Expr{boolLit(nowaitArg)}, closures...)
+	stmts := append(prefix, methodStmt(ident(p.enclosingThreadVar), "Sections", sectionArgs...))
+	if hasReduction && !userNowait {
+		stmts = append(stmts, methodStmt(ident(p.enclosingThreadVar), "Barrier"))
+	}
+	return c.replacePlanWithBlock(p, stmts)
+}
+
+// sectionBlocks returns, in source order, the section block statements of
+// outer that the parser recognised as //gompher section targets.
+func (c *fileContext) sectionBlocks(p *directivePlan, outer *ast.BlockStmt) []*ast.BlockStmt {
+	sectionTargets := make(map[*ast.BlockStmt]bool)
+	for _, plan := range c.plans {
+		if plan.kind == parser.DirSection {
+			if block, ok := plan.target.(*ast.BlockStmt); ok {
+				sectionTargets[block] = true
+			}
+		}
+	}
 	var blocks []*ast.BlockStmt
-	var sectionPositions []token.Pos
 	for _, stmt := range outer.List {
 		block, ok := stmt.(*ast.BlockStmt)
 		if !ok {
 			continue
 		}
-		sd, found := findSectionDirective(result, block)
-		if !found {
-			continue
-		}
-		blocks = append(blocks, block)
-		sectionPositions = append(sectionPositions, sd.Pos)
-	}
-
-	if len(blocks) == 0 {
-		return fmt.Errorf("%s at line %d: no section blocks found", runtimeFunc, line)
-	}
-
-	elems := make([]ast.Expr, len(blocks))
-	for i, block := range blocks {
-		body := block
-		if !cd.empty() {
-			isLast := i == len(blocks)-1
-			stmts := append([]ast.Stmt{}, cd.sectionPrefix()...)
-			stmts = append(stmts, block.List...)
-			stmts = append(stmts, cd.sectionSuffix(isLast)...)
-			body = &ast.BlockStmt{List: stmts}
-		}
-		elems[i] = buildClosure(body)
-	}
-
-	call := buildRuntimeCall(runtimeFunc, buildFuncSlice(elems))
-
-	captures := cd.captures()
-	var replaced bool
-	if len(captures) > 0 {
-		replaced = replaceBlockStmtWithPrefix(result.File, outer, call, captures)
-	} else {
-		replaced = replaceBlockStmt(result.File, outer, call)
-	}
-	if !replaced {
-		return fmt.Errorf("%s at line %d: body block not found in AST", runtimeFunc, line)
-	}
-
-	// Strip the sections and section comments so go/format does not leave them
-	// orphaned around the synthesized call.
-	removeDirectiveComment(result.File, dirPos)
-	for _, pos := range sectionPositions {
-		removeDirectiveComment(result.File, pos)
-	}
-
-	return nil
-}
-
-// findSectionDirective returns the SectionDirective whose body is block, if one
-// exists among the parsed nodes. The pointer comparison ties a raw *ast.BlockStmt
-// back to the section the parser recognized for it.
-func findSectionDirective(result *parser.ParseResult, block *ast.BlockStmt) (parser.SectionDirective, bool) {
-	for _, node := range result.Nodes {
-		if sd, ok := node.Directive.(parser.SectionDirective); ok && sd.Node == block {
-			return sd, true
+		if sectionTargets[block] {
+			blocks = append(blocks, block)
 		}
 	}
-	return parser.SectionDirective{}, false
+	return blocks
 }

@@ -1,5 +1,5 @@
 BINARY_NAME=gompher
-MAIN_PATH=./cmd/gompher/main.go
+MAIN_PATH=./cmd/gompher
 THESIS_PATH=./docs/thesis
 
 all: build test

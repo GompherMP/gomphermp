@@ -4,96 +4,190 @@ import (
 	"fmt"
 	"go/ast"
 	"go/token"
+	"go/types"
+	"strconv"
 )
 
-// loopCounterName is the synthetic 0-based iteration counter introduced when a
-// loop is normalized onto the runtime's [0, N) space. It is reserved; loop
-// bodies are not expected to reference it (the same assumption the codebase
-// makes for threadID and the _fp_/_red_/_lp_ prefixes).
-const loopCounterName = "_gompherIter"
+// normalizedLoop is a loop directive decomposed into the pieces the
+// chunk-callback code generator needs. It is computed from the pristine AST
+// (before any rewrite) and every name it allocates is hygienic.
+type normalizedLoop struct {
+	count     ast.Expr // references the hoisted count local
+	hoists    []ast.Stmt
+	bind      []ast.Stmt // per-iteration bindings (induction variable, range key/value)
+	body      *ast.BlockStmt
+	iterName  string
+	startName string
+	endName   string
+	countName string
+}
 
-// loopForm is a canonical for loop decomposed into the parts needed either to
-// emit it directly (the simple form) or to normalize it onto [0, N).
-//
-// It models the canonical loop:
-//
-//	for v := lb; v relop b; <step>
-//
-// where relop is one of <, <=, >, >= and step is v++, v--, v += c or v -= c,
-// with the direction of relop and step in agreement. lb, b and c are assumed
-// loop-invariant.
+// loopForm is the canonical `for v := lb; v relop b; step` decomposition.
 type loopForm struct {
-	loopVar    string      // induction variable
-	lb         ast.Expr    // lower bound (init RHS)
-	bound      ast.Expr    // comparison bound b in `v relop b`
-	step       ast.Expr    // step magnitude; nil denotes a unit step (++ / --)
-	descending bool        // true for the `>`/`>=` + `--`/`-=` direction
-	relop      token.Token // LSS, LEQ, GTR or GEQ
+	loopVar    string
+	varExpr    ast.Expr
+	lb         ast.Expr
+	bound      ast.Expr
+	step       ast.Expr // positive magnitude (nil means one)
+	descending bool
+	relop      token.Token
 }
 
-// simple reports whether the loop is the narrow canonical form
-// `for v := 0; v < N; v++`, which the runtime distributes directly over [0, N)
-// with no remapping. Only this form takes the fast emission path, keeping the
-// common case's generated code identical to a hand-written worksharing loop.
-func (f loopForm) simple() bool {
-	return f.relop == token.LSS && !f.descending && f.stepIsOne() && isIntLit(f.lb, "0")
-}
-
-// stepIsOne reports whether the loop advances by exactly one each iteration.
-func (f loopForm) stepIsOne() bool {
-	return f.step == nil || isIntLit(f.step, "1")
-}
-
-// inclusive reports whether the comparison includes the bound (<= or >=).
 func (f loopForm) inclusive() bool {
 	return f.relop == token.LEQ || f.relop == token.GEQ
 }
 
-// analyzeLoop decomposes forStmt into a loopForm, enforcing the canonical loop
-// form GompherMP accepts. Loops outside this form (non-countable, an unexpected
-// step, a condition that does not test the induction variable, or a step whose
-// direction contradicts the condition) are rejected with a diagnostic.
-func analyzeLoop(forStmt *ast.ForStmt) (loopForm, error) {
+// normalizeLoop builds the normalized form of a for/range statement for p.
+func (c *fileContext) normalizeLoop(p *directivePlan, stmt ast.Stmt) (*normalizedLoop, error) {
+	switch s := stmt.(type) {
+	case *ast.ForStmt:
+		return c.normalizeForStmt(p, s)
+	case *ast.RangeStmt:
+		return c.normalizeRangeStmt(p, s)
+	default:
+		return nil, fmt.Errorf("line %d: directive requires a for or range loop, got %T", p.line, stmt)
+	}
+}
+
+func (c *fileContext) normalizeForStmt(p *directivePlan, s *ast.ForStmt) (*normalizedLoop, error) {
+	form, err := analyzeLoopForm(s)
+	if err != nil {
+		return nil, fmt.Errorf("line %d: %w", p.line, err)
+	}
+
+	loopType, ok := c.pkgInfo.exprType(form.varExpr)
+	if !ok {
+		return nil, fmt.Errorf("line %d: cannot resolve the type of loop variable %q", p.line, form.loopVar)
+	}
+	typeName, err := c.pkgInfo.integerTypeName(loopType, c.qual)
+	if err != nil {
+		return nil, fmt.Errorf("line %d: %w", p.line, err)
+	}
+	typeExpr := ident(typeName)
+
+	n := &normalizedLoop{
+		iterName:  fmt.Sprintf("__gmp_iter_%d", p.id),
+		startName: fmt.Sprintf("__gmp_start_%d", p.id),
+		endName:   fmt.Sprintf("__gmp_end_%d", p.id),
+		countName: fmt.Sprintf("__gmp_count_%d", p.id),
+		body:      s.Body,
+	}
+	lbName := fmt.Sprintf("__gmp_lb_%d", p.id)
+	boundName := fmt.Sprintf("__gmp_bound_%d", p.id)
+	stepName := fmt.Sprintf("__gmp_step_%d", p.id)
+
+	// Hoist every bound/step exactly once, converted to the loop variable's
+	// type so all of the trip-count and recovery arithmetic stays in one type.
+	n.hoists = append(n.hoists,
+		define([]ast.Expr{ident(lbName)}, conversion(cloneExpr(typeExpr), form.lb)),
+		define([]ast.Expr{ident(boundName)}, conversion(cloneExpr(typeExpr), form.bound)),
+	)
+	if form.step == nil {
+		n.hoists = append(n.hoists, define([]ast.Expr{ident(stepName)}, conversion(cloneExpr(typeExpr), intLit(1))))
+	} else {
+		n.hoists = append(n.hoists, define([]ast.Expr{ident(stepName)}, conversion(cloneExpr(typeExpr), form.step)))
+	}
+
+	n.hoists = append(n.hoists, define([]ast.Expr{ident(n.countName)}, conversion(ident("int"), tripCountExpr(form, lbName, boundName, stepName, typeExpr))))
+
+	// An empty loop must not wrap for unsigned loop variables: when the bound
+	// is already past the lower bound, force the count to zero explicitly.
+	var emptyCond ast.Expr
+	if form.descending {
+		emptyCond = binary(ident(boundName), token.GTR, ident(lbName))
+	} else {
+		emptyCond = binary(ident(boundName), token.LSS, ident(lbName))
+	}
+	n.hoists = append(n.hoists, &ast.IfStmt{
+		Cond: emptyCond,
+		Body: &ast.BlockStmt{List: []ast.Stmt{
+			assignOne(token.ASSIGN, ident(n.countName), intLit(0)),
+		}},
+	})
+
+	// Recover the user's induction variable from the zero-based iterator.
+	var recovered ast.Expr
+	term := binary(conversion(cloneExpr(typeExpr), ident(n.iterName)), token.MUL, ident(stepName))
+	if form.descending {
+		recovered = binary(ident(lbName), token.SUB, term)
+	} else {
+		recovered = binary(ident(lbName), token.ADD, term)
+	}
+	n.bind = append(n.bind, define([]ast.Expr{ident(form.loopVar)}, recovered))
+	n.bind = append(n.bind, buildBlankUse(form.loopVar))
+	n.count = ident(n.countName)
+	return n, nil
+}
+
+// tripCountExpr builds
+//
+//	ascending:  (bound-lb + step [- 1]) / step
+//	descending: (lb-bound + step [- 1]) / step
+//
+// The inclusive forms add one extra iteration (+ step instead of step-1).
+func tripCountExpr(f loopForm, lbName, boundName, stepName string, typeExpr ast.Expr) ast.Expr {
+	var base ast.Expr
+	if f.descending {
+		base = binary(ident(lbName), token.SUB, ident(boundName))
+	} else {
+		base = binary(ident(boundName), token.SUB, ident(lbName))
+	}
+
+	// The numerator is base + step - 1 for an exclusive bound, base + step for
+	// an inclusive one. Both are then divided by the positive step.
+	var numer ast.Expr
+	if f.inclusive() {
+		numer = binary(base, token.ADD, ident(stepName))
+	} else {
+		numer = binary(base, token.ADD, binary(ident(stepName), token.SUB, conversion(cloneExpr(typeExpr), intLit(1))))
+	}
+	return paren(binary(paren(numer), token.QUO, ident(stepName)))
+}
+
+func analyzeLoopForm(s *ast.ForStmt) (loopForm, error) {
 	var f loopForm
 
-	// init: v := lb
-	if forStmt.Init == nil {
+	if s.Init == nil {
 		return f, fmt.Errorf("non-canonical loop: missing init statement (want `v := lb`)")
 	}
-	assign, ok := forStmt.Init.(*ast.AssignStmt)
-	if !ok || len(assign.Lhs) != 1 || len(assign.Rhs) != 1 {
+	init, ok := s.Init.(*ast.AssignStmt)
+	if !ok || len(init.Lhs) != 1 || len(init.Rhs) != 1 {
 		return f, fmt.Errorf("non-canonical loop: init must be `v := lb`")
 	}
-	ident, ok := assign.Lhs[0].(*ast.Ident)
+	if init.Tok != token.DEFINE {
+		return f, fmt.Errorf("//gompher loop directives require `:=` loop initialization (write `for i := ...`)")
+	}
+	loopIdent, ok := init.Lhs[0].(*ast.Ident)
 	if !ok {
 		return f, fmt.Errorf("non-canonical loop: init left side must be an identifier")
 	}
-	f.loopVar = ident.Name
-	f.lb = assign.Rhs[0]
+	f.loopVar = loopIdent.Name
+	f.varExpr = loopIdent
+	f.lb = init.Rhs[0]
 
-	// cond: v relop b, with the induction variable on the left.
-	if forStmt.Cond == nil {
-		return f, fmt.Errorf("non-canonical loop: missing condition (want `%s relop b`)", f.loopVar)
+	if s.Cond == nil {
+		return f, fmt.Errorf("non-canonical loop: missing condition (want `%s relop bound`)", f.loopVar)
 	}
-	bin, ok := forStmt.Cond.(*ast.BinaryExpr)
+	cond, ok := s.Cond.(*ast.BinaryExpr)
 	if !ok {
 		return f, fmt.Errorf("non-canonical loop: condition must compare %q against a bound", f.loopVar)
 	}
-	if id, ok := bin.X.(*ast.Ident); !ok || id.Name != f.loopVar {
-		return f, fmt.Errorf("non-canonical loop: condition must test %q on the left (`%s relop b`)", f.loopVar, f.loopVar)
+	left, ok := cond.X.(*ast.Ident)
+	if !ok || left.Name != f.loopVar {
+		return f, fmt.Errorf("non-canonical loop: condition must test %q on the left (`%s relop bound`)", f.loopVar, f.loopVar)
 	}
-	switch bin.Op {
+	switch cond.Op {
 	case token.LSS, token.LEQ, token.GTR, token.GEQ:
-		f.relop = bin.Op
+		f.relop = cond.Op
 	default:
-		return f, fmt.Errorf("non-canonical loop: condition operator %q not supported (use <, <=, >, >=)", bin.Op)
+		return f, fmt.Errorf("non-canonical loop: condition operator %q is not supported (use <, <=, >, >=)", cond.Op)
 	}
-	f.bound = bin.Y
+	f.bound = cond.Y
 
-	// step: v++ | v-- | v += c | v -= c
-	switch post := forStmt.Post.(type) {
+	switch post := s.Post.(type) {
 	case *ast.IncDecStmt:
-		if id, ok := post.X.(*ast.Ident); !ok || id.Name != f.loopVar {
+		id, ok := post.X.(*ast.Ident)
+		if !ok || id.Name != f.loopVar {
 			return f, fmt.Errorf("non-canonical loop: step must advance %q", f.loopVar)
 		}
 		f.descending = post.Tok == token.DEC
@@ -102,7 +196,8 @@ func analyzeLoop(forStmt *ast.ForStmt) (loopForm, error) {
 		if len(post.Lhs) != 1 || len(post.Rhs) != 1 {
 			return f, fmt.Errorf("non-canonical loop: step must be `%s += c` or `%s -= c`", f.loopVar, f.loopVar)
 		}
-		if id, ok := post.Lhs[0].(*ast.Ident); !ok || id.Name != f.loopVar {
+		id, ok := post.Lhs[0].(*ast.Ident)
+		if !ok || id.Name != f.loopVar {
 			return f, fmt.Errorf("non-canonical loop: step must advance %q", f.loopVar)
 		}
 		switch post.Tok {
@@ -114,12 +209,13 @@ func analyzeLoop(forStmt *ast.ForStmt) (loopForm, error) {
 			return f, fmt.Errorf("non-canonical loop: step must be `%s += c` or `%s -= c`", f.loopVar, f.loopVar)
 		}
 		f.step = post.Rhs[0]
+		if v, ok := constInt(f.step); ok && v <= 0 {
+			return f, fmt.Errorf("non-canonical loop: step must be a positive constant, got %d", v)
+		}
 	default:
 		return f, fmt.Errorf("non-canonical loop: step must be `%s++`, `%s--`, `%s += c` or `%s -= c`", f.loopVar, f.loopVar, f.loopVar, f.loopVar)
 	}
 
-	// The condition and the step must move in the same direction; otherwise the
-	// loop is empty or unbounded.
 	condDescending := f.relop == token.GTR || f.relop == token.GEQ
 	if f.descending != condDescending {
 		return f, fmt.Errorf("non-canonical loop: condition %q and step direction disagree", f.relop)
@@ -127,76 +223,152 @@ func analyzeLoop(forStmt *ast.ForStmt) (loopForm, error) {
 	return f, nil
 }
 
-// iterationCount returns the value passed to the runtime as the iteration space
-// size: the bare bound for the simple form, or the normalized trip count.
-func (f loopForm) iterationCount() ast.Expr {
-	if f.simple() {
-		return f.bound
-	}
-	return f.tripCount()
-}
-
-// tripCount builds the number of iterations of a normalized loop:
-//
-//	ascending  (<,  <=): (b - lb)  [+ s] [- 1] [/ s]
-//	descending (>,  >=): (lb - b)  [+ s] [- 1] [/ s]
-//
-// For a unit step the `/ s` is dropped and the count is just (base) or
-// (base + 1) for an inclusive bound. Fresh nodes are used throughout so the
-// expression can also be reused (e.g. for the lastprivate guard).
-func (f loopForm) tripCount() ast.Expr {
-	var base ast.Expr // b - lb (ascending) or lb - b (descending)
-	if f.descending {
-		base = binExpr(cloneExpr(f.lb), token.SUB, cloneExpr(f.bound))
-	} else {
-		base = binExpr(cloneExpr(f.bound), token.SUB, cloneExpr(f.lb))
-	}
-
-	if f.stepIsOne() {
-		if f.inclusive() {
-			return binExpr(base, token.ADD, intLit("1"))
+func constInt(e ast.Expr) (int64, bool) {
+	switch v := e.(type) {
+	case *ast.BasicLit:
+		if v.Kind != token.INT {
+			return 0, false
 		}
-		return base
+		n, err := strconv.ParseInt(v.Value, 0, 64)
+		return n, err == nil
+	case *ast.ParenExpr:
+		return constInt(v.X)
+	case *ast.UnaryExpr:
+		switch v.Op {
+		case token.SUB:
+			if n, ok := constInt(v.X); ok {
+				return -n, true
+			}
+		case token.ADD:
+			return constInt(v.X)
+		}
 	}
-
-	s := atomize(cloneExpr(f.step))
-	numer := binExpr(base, token.ADD, s) // base + s
-	if !f.inclusive() {
-		numer = binExpr(numer, token.SUB, intLit("1")) // base + s - 1
-	}
-	return binExpr(paren(numer), token.QUO, atomize(cloneExpr(f.step)))
+	return 0, false
 }
 
-// inductionRecovery builds `v := lb ± _gompherIter*step`, the statement
-// prepended to the body of a normalized loop so the body sees the user's
-// induction variable rather than the 0-based counter.
-func (f loopForm) inductionRecovery() ast.Stmt {
-	var term ast.Expr = &ast.Ident{Name: loopCounterName}
-	if !f.stepIsOne() {
-		term = binExpr(&ast.Ident{Name: loopCounterName}, token.MUL, atomize(cloneExpr(f.step)))
+func (c *fileContext) normalizeRangeStmt(p *directivePlan, s *ast.RangeStmt) (*normalizedLoop, error) {
+	if s.Tok == token.ASSIGN {
+		return nil, fmt.Errorf("line %d: //gompher range directives require `:=` (write `for i := range ...`)", p.line)
+	}
+	seqType, ok := c.pkgInfo.exprType(s.X)
+	if !ok {
+		return nil, fmt.Errorf("line %d: cannot resolve the type of the ranged expression", p.line)
 	}
 
-	var rhs ast.Expr
-	switch {
-	case isIntLit(f.lb, "0") && !f.descending:
-		rhs = term // lb == 0: i := _gompherIter[*step]
-	case f.descending:
-		rhs = binExpr(cloneExpr(f.lb), token.SUB, term)
-	default:
-		rhs = binExpr(cloneExpr(f.lb), token.ADD, term)
+	n := &normalizedLoop{
+		iterName:  fmt.Sprintf("__gmp_iter_%d", p.id),
+		startName: fmt.Sprintf("__gmp_start_%d", p.id),
+		endName:   fmt.Sprintf("__gmp_end_%d", p.id),
+		countName: fmt.Sprintf("__gmp_count_%d", p.id),
+		body:      s.Body,
+	}
+	seqName := fmt.Sprintf("__gmp_seq_%d", p.id)
+	n.hoists = append(n.hoists, define([]ast.Expr{ident(seqName)}, s.X))
+	n.count = ident(n.countName)
+
+	u := seqType.Underlying()
+	switch t := u.(type) {
+	case *types.Basic:
+		switch {
+		case t.Info()&types.IsInteger != 0:
+			n.hoists = append(n.hoists, define([]ast.Expr{ident(n.countName)}, conversion(ident("int"), ident(seqName))))
+			if key := rangeKeyName(s); key != "" {
+				elemType := seqType
+				if kt, ok := c.pkgInfo.exprType(s.Key); ok {
+					elemType = kt
+				}
+				typeName, err := rangeIntegerTypeName(c, elemType)
+				if err != nil {
+					return nil, fmt.Errorf("line %d: %w", p.line, err)
+				}
+				n.bind = append(n.bind, define([]ast.Expr{ident(key)}, conversion(ident(typeName), ident(n.iterName))))
+				n.bind = append(n.bind, buildBlankUse(key))
+			}
+			return n, nil
+
+		case t.Info()&types.IsString != 0:
+			n.hoists = append(n.hoists, define([]ast.Expr{ident(n.countName)}, call(ident("len"), ident(seqName))))
+			if key := rangeKeyName(s); key != "" {
+				n.bind = append(n.bind, define([]ast.Expr{ident(key)}, ident(n.iterName)))
+				n.bind = append(n.bind, buildBlankUse(key))
+			}
+			if value := rangeValueName(s); value != "" {
+				n.bind = append(n.bind, define([]ast.Expr{ident(value)}, conversion(ident("rune"), index(ident(seqName), ident(n.iterName)))))
+				n.bind = append(n.bind, buildBlankUse(value))
+			}
+			return n, nil
+		}
+		return nil, fmt.Errorf("line %d: range over %s is not supported by this directive", p.line, types.TypeString(seqType, c.qual))
+
+	case *types.Slice:
+		n.hoists = append(n.hoists, define([]ast.Expr{ident(n.countName)}, call(ident("len"), ident(seqName))))
+		n.bind = append(n.bind, rangeIndexBindings(s, n.iterName, seqName)...)
+		return n, nil
+
+	case *types.Array:
+		n.hoists = append(n.hoists, define([]ast.Expr{ident(n.countName)}, call(ident("len"), ident(seqName))))
+		n.bind = append(n.bind, rangeIndexBindings(s, n.iterName, seqName)...)
+		return n, nil
+
+	case *types.Pointer:
+		if _, ok := t.Elem().Underlying().(*types.Array); ok {
+			n.hoists = append(n.hoists, define([]ast.Expr{ident(n.countName)}, call(ident("len"), ident(seqName))))
+			n.bind = append(n.bind, rangeIndexBindings(s, n.iterName, seqName)...)
+			return n, nil
+		}
+		return nil, fmt.Errorf("line %d: range over pointer to non-array is not supported", p.line)
+
+	case *types.Map:
+		return nil, fmt.Errorf("line %d: range over a map cannot be parallelized (iteration order is undefined)", p.line)
+	case *types.Chan:
+		return nil, fmt.Errorf("line %d: range over a channel cannot be parallelized", p.line)
 	}
 
-	return &ast.AssignStmt{
-		Lhs: []ast.Expr{&ast.Ident{Name: f.loopVar}},
-		Tok: token.DEFINE,
-		Rhs: []ast.Expr{rhs},
-	}
+	return nil, fmt.Errorf("line %d: range over %s is not supported by this directive", p.line, types.TypeString(seqType, c.qual))
 }
 
-// isIntLit reports whether e is the integer literal with the given value. The
-// small expression constructors it pairs with (binExpr, paren, intLit, atomize)
-// live with the other AST constructors in astbuild.go.
-func isIntLit(e ast.Expr, val string) bool {
-	lit, ok := e.(*ast.BasicLit)
-	return ok && lit.Kind == token.INT && lit.Value == val
+func rangeIntegerTypeName(c *fileContext, t types.Type) (string, error) {
+	if basic, ok := t.Underlying().(*types.Basic); ok && basic.Info()&types.IsUntyped != 0 {
+		return "int", nil
+	}
+	return c.pkgInfo.integerTypeName(t, c.qual)
+}
+
+func rangeKeyName(s *ast.RangeStmt) string {
+	if s.Key == nil {
+		return ""
+	}
+	if id, ok := s.Key.(*ast.Ident); ok {
+		if id.Name == "_" {
+			return ""
+		}
+		return id.Name
+	}
+	return ""
+}
+
+func rangeValueName(s *ast.RangeStmt) string {
+	if s.Value == nil {
+		return ""
+	}
+	if id, ok := s.Value.(*ast.Ident); ok {
+		if id.Name == "_" {
+			return ""
+		}
+		return id.Name
+	}
+	return ""
+}
+
+func rangeIndexBindings(s *ast.RangeStmt, iterName, seqName string) []ast.Stmt {
+	var out []ast.Stmt
+	if key := rangeKeyName(s); key != "" {
+		out = append(out, define([]ast.Expr{ident(key)}, ident(iterName)))
+		out = append(out, buildBlankUse(key))
+	}
+	if value := rangeValueName(s); value != "" {
+		out = append(out, define([]ast.Expr{ident(value)}, index(ident(seqName), ident(iterName))))
+		out = append(out, buildBlankUse(value))
+	}
+	return out
 }

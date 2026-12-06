@@ -1,0 +1,43 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    name: Vet, Race Tests, and Examples
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Go vet
+        run: go vet ./...
+
+      - name: Race test suite (including E2E & examples)
+        run: go test -race -count=1 -timeout=240s ./...
+
+      - name: Race test suite with gompher_trace tag
+        run: go test -race -tags gompher_trace -count=1 -timeout=120s ./pkg/runtime/...
+
+      - name: Verify 32-bit compilation (GOARCH=386)
+        env:
+          GOOS: linux
+          GOARCH: "386"
+        run: |
+          go test -c ./pkg/runtime
+          rm -f runtime.test
+
+      - name: Fuzz parser smoke check
+        run: go test -fuzz=FuzzParse -fuzztime=5s ./internal/parser
+
+      - name: Build CLI and run static check on examples & benchmarks
+        run: |
+          go build -o gompher ./cmd/gompher
+          ./gompher --version
+          ./gompher check --strict ./examples/... ./benchmarks/...

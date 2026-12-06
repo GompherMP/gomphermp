@@ -1,169 +1,246 @@
 # Runtime
 
-The runtime is the concurrency backbone of GompherMP. It provides the primitives that the transformer-generated code calls to spawn goroutine teams, distribute work, and synchronize across goroutines. Together with the parser and the transformer, it closes the loop from a `//gompher`-annotated Go program to a correctly-running parallel binary.
+`pkg/runtime` is the concurrency backbone of GompherMP. The transformer emits
+calls into this package for every `//gompher` directive. The runtime provides:
 
-Where the parser turns directives into typed structs and the transformer rewrites the AST, the runtime is what actually runs. Every `Parallel`, `For`, `Critical`, `Barrier`, etc. call in the generated code maps to a function in this package.
+- parallel regions with an elastic, deadlock-free worker pool;
+- OpenMP-style worksharing constructs (`for`, `sections`, `single`, `master`);
+- task parallelism with `taskwait`, `taskgroup`, `taskloop` and event-driven
+  `depend` ordering;
+- low-contention barriers and named/anonymous `critical` sections;
+- portable atomic helpers for every Go numeric type.
 
----
-
-## Pipeline
-
-```
- Transformer-generated Go code
-        |
-        v
- runtime.Parallel(...)
-        Submits one job per worker to the persistent goroutine pool,
-        registers each worker in a team context, and waits for all of them
-        to finish (implicit barrier).
-        |
-        v
- Work-sharing constructs
-        runtime.For, runtime.ForDynamic, runtime.Sections
-        submit jobs to the same pool and distribute work units across the
-        team according to a scheduling policy.
-        |
-        v
- Synchronization primitives
-        runtime.Critical, runtime.Single, runtime.Master, runtime.Barrier
-        coordinate goroutines inside the team (mutual exclusion, single-execution,
-        master-only blocks, explicit synchronization points).
-```
+The previous proof-of-concept runtime recovered the current team and task from
+the goroutine ID (`runtime.Stack`, `getGoroutineID`, global `teamMap`/`taskMap`).
+That machinery is gone. Execution context is now passed explicitly through
+`*Team`, `*Thread` and `*TaskScope`, so the runtime no longer has goroutine-local
+storage, stack parsing, or a global map lookup on every operation.
 
 ---
 
-## Architecture: persistent goroutine pool
+## Architecture
 
-At package initialization (`init()` in `pool.go`), the runtime pre-instantiates a worker pool sized to `runtime.GOMAXPROCS(0)`. The workers are long-lived goroutines that consume jobs from a shared channel and stay alive across every parallel region in the program. This mirrors the worker-pool architecture used by production OpenMP runtimes (libgomp, Intel OpenMP) and avoids paying goroutine creation/teardown cost on every `Parallel`, `For`, `Sections` call.
+### Explicit context
 
-### Configuration
-
-```go
-runtime.PoolSize()         // current pool size
-runtime.SetPoolSize(n)     // resize the pool (creates a new pool and shuts down the old workers)
-runtime.CurrentTeamSize()  // size of the team the calling goroutine belongs to (1 if none)
+```
+Parallel(numThreads, body func(*Thread))
+        |
+        +-- Thread{team, id, nthreads}          thread 0 = calling goroutine
+        +-- Team{barrier, root TaskScope, ...}  shared by the region
+        +-- TaskScope{parent, deps, counters}   explicit task tree node
 ```
 
-`SetPoolSize(n)` with `n <= 0` is clamped to `1` (sequential execution) so misuse degrades gracefully instead of producing a broken pool. In production, prefer setting `GOMAXPROCS` before the program starts to control the initial pool size; `SetPoolSize` is primarily a testing and tuning hook.
+`*Thread` is the handle passed to a region body. Every method is nil-safe: a nil
+`*Thread` degrades to a one-thread sequential execution with no barrier. This
+lets code use the same constructs outside a region without checking a global
+goroutine table.
+
+### Elastic worker pool
+
+`Parallel` runs thread 0 directly on the calling goroutine, so a one-thread
+region allocates no goroutine and performs no pool round trip. Threads
+`1..numThreads-1` are taken from an idle stack. If the stack is empty - for
+example because several `Parallel` calls run concurrently - a fresh worker is
+spawned on demand. No `Parallel` call ever waits for a worker held by another
+region, and no channel is ever closed while a caller might send on it.
+
+When a worker finishes, it returns to the idle stack if the stack is below the
+current `PoolSize`; otherwise it exits cleanly. `SetPoolSize` updates the target
+atomically, wakes and drains excess idle workers, and is safe to call while
+regions are running.
+
+### Tasks and work-stealing
+
+Every scheduler worker owns a Chase-Lev work-stealing deque
+(`workDeque` in `deque.go`): a power-of-two ring of atomic task slots that grows
+by 2x on demand. A task spawned from a worker-owned scope is pushed onto that
+worker's LIFO end, giving excellent cache locality for recursive
+divide-and-conquer work. Idle workers and helping waiters steal from the FIFO
+end, so the oldest subtrees spread across the pool.
+
+A small global injection queue (`taskScheduler.queue`) carries work from
+external callers, the shared `Team.root` scope, and dependency releases. The
+worker loop runs own-deque work first, checks the injection queue periodically
+(every 61st pop, mirroring the Go scheduler) and whenever the deque is empty,
+then steals from a pseudorandom offset across other deques before parking.
+
+A goroutine that would otherwise block - in `Taskwait`, at the end of a
+`Taskgroup`, or entering `Barrier` - first runs ready tasks itself, using its
+own worker deque when it has one and otherwise stealing/helping. This gives two
+important properties:
+
+- recursive divide-and-conquer tasks (quicksort, mergesort, n-queens, ...) make
+  progress at arbitrary depth without a dedicated goroutine per task;
+- total goroutine count stays bounded even for `Taskloop` with millions of
+  grains.
+
+All shared deque slots and indices are `sync/atomic` operations. Producer/owner
+push, owner pop and thief CAS follow the Chase-Lev protocol, so the deque is
+race-free under `go test -race`, and a resize (grow) publishes a new ring with
+`atomic.Pointer` while old buffers remain valid for concurrent thieves.
+
+### Optional runtime/trace
+
+Building with `-tags gompher_trace` instruments the key constructs with Go's
+standard `runtime/trace` regions: `gompher:parallel`, `gompher:barrier`,
+`gompher:for`, `gompher:sections`, `gompher:single`, `gompher:taskgroup`,
+`gompher:taskwait`, `gompher:task` and `gompher:taskloop`. Without the tag the
+helpers are inlineable no-ops, so there is no runtime or allocation overhead.
+
+```bash
+go test -tags gompher_trace ./pkg/runtime/...
+# Build any program with the tag, run it under runtime/trace, then inspect the trace.
+go build -tags gompher_trace ./...
+```
+
+### Per-construct work state
+
+Each `*Thread` increments a private `workSeq` for every worksharing construct.
+`Team.getWorkState(seq)` returns a dedicated cache-line-padded state block for
+that invocation. Back-to-back `nowait` dynamic loops, sections and singles
+therefore never share a counter or election flag. At a full barrier the team
+recycles slots, because every thread has necessarily completed the same set of
+constructs.
+
+### Panic safety
+
+Every worker recovers panics, records the first one, and poisons the team
+barrier. Poisoned barriers wake all waiters immediately and make all future
+waits return, so a failed thread never leaves its peers blocked. Once all
+workers have exited, `Parallel` (and `Taskgroup`) re-panics the first captured
+value on the calling goroutine.
 
 ---
 
 ## Public API
 
-### Work distribution - `parallel.go`
-
-GompherMP follows the OpenMP worksharing model: a `Parallel` region creates a
-team that persists for the whole region, and the worksharing constructs (`For`,
-`Sections`, `ForDynamic`) distribute work **across that existing team** rather
-than provisioning their own. Each is called by every team goroutine and ends at
-an implicit barrier. The combined constructs (`ParallelFor`, `ParallelSections`,
-`ParallelForDynamic`) are standalone sugar for a worksharing construct wrapped
-in a `Parallel`.
+### Parallel regions - `parallel.go`
 
 | Function | Purpose |
 |---|---|
-| `Parallel(body func(int))` | Submits `PoolSize()` jobs to the pool, each receiving its thread ID, and waits for all to finish (implicit barrier). When invoked from inside an already-active parallel region, serializes the call: the body runs once with thread ID 0 in a virtual team of size 1 (nested parallelism disabled, matching OpenMP's default). |
-| `For(threadID int, body func(int), iterations int)` | Worksharing static loop: the calling goroutine runs the contiguous chunk of `[0, iterations)` assigned to its `threadID` out of the current team, then waits at the implicit barrier. Standalone (no team) it runs the whole loop sequentially. |
-| `ForDynamic(body func(int), iterations, chunkSize int)` | Worksharing dynamic loop: team goroutines claim chunks of `chunkSize` from the team's shared cursor until exhausted, then barrier. Suited for iterations with variable cost. Standalone it runs sequentially. |
-| `Sections(sections []func())` | Worksharing: the team claims the independent blocks from the shared cursor so each runs exactly once, then barriers. Standalone it runs them sequentially. |
-| `ParallelFor(body func(int), iterations int)` | Combined: `Parallel` + static `For` in one call. |
-| `ParallelForDynamic(body func(int), iterations, chunkSize int)` | Combined: `Parallel` + dynamic `ForDynamic` in one call. |
-| `ParallelSections(sections []func())` | Combined: `Parallel` + `Sections` in one call. |
+| `Parallel(numThreads int, body func(*Thread))` | Runs `body` on `numThreads` threads. `numThreads <= 0` uses `PoolSize()`. The caller is thread 0. Drains the root task subtree and re-panics the first panic. |
+| `ParallelIf(cond bool, numThreads int, body func(*Thread))` | `Parallel` when `cond` is true; otherwise sequential one-thread execution that still drains its task scope. |
+| `(*Thread).Parallel(numThreads int, body func(*Thread))` | Nested region, serialized into a fresh virtual one-thread team (OpenMP nested-disabled default). |
+| `(*Thread).ParallelIf(cond bool, numThreads int, body func(*Thread))` | As above, with a condition. |
 
-### Pool management - `pool.go`
+### Thread metadata and worksharing
 
-| Function | Purpose |
+| Method | Purpose |
 |---|---|
-| `PoolSize() int` | Returns the size of the active pool. |
-| `SetPoolSize(n int)` | Replaces the active pool with a new one of size `n` (clamped to 1 if non-positive). Old workers exit cleanly when their channel closes. |
-| `CurrentTeamSize() int` | Returns the size of the team the calling goroutine belongs to, or `1` if the caller is not inside any parallel region. |
+| `ID() int` | This thread's index, `0..NumThreads-1`. |
+| `NumThreads() int` | Team size (1 for a nil `*Thread`). |
+| `TaskScope() *TaskScope` | The team's root task scope. |
+| `Barrier()` | Wait for all team members and drain the root task subtree. Poison-aware. |
+| `For(iterations int, sched Schedule, chunkSize int, nowait bool, body func(start, end int))` | Half-open `[start,end)` worksharing loop. `ScheduleStatic`, `ScheduleDynamic`, `ScheduleGuided`. |
+| `Sections(nowait bool, sections ...func())` | Execute every block exactly once across the team. |
+| `Single(nowait bool, body func())` | Execute `body` on exactly one thread. |
+| `Master(body func())` | Execute `body` on thread 0 only (no barrier). |
+
+`ScheduleStatic` uses contiguous blocks when `chunkSize <= 0`, and round-robin
+chunks when `chunkSize > 0`. `ScheduleDynamic` defaults to chunk 1.
+`ScheduleGuided` uses `max(minChunk, ceil(remaining/(2*teamSize)))`, with
+`minChunk = 1` by default. All three paths use overflow-safe arithmetic, so
+`math.MaxInt` iterations and/or chunk sizes are valid.
+
+Top-level `Barrier()` is a no-op: outside a region there is no explicit team to
+synchronize. Inside a region use `(*Thread).Barrier()`.
+
+### Tasks - `task.go`, `depend.go`
+
+| API | Purpose |
+|---|---|
+| `(*Thread).Task(body func(*TaskScope))` | Spawn an asynchronous child task. |
+| `(*Thread).TaskIf(cond, body)` | Spawn when true; otherwise run synchronously. |
+| `(*Thread).Taskwait()` | Wait for direct children of the thread's task scope. |
+| `(*Thread).Taskgroup(body func(*TaskScope))` | Run `body` in a child scope and wait for its whole subtree. |
+| `(*Thread).Taskloop(iterations, grainsize int, nogroup bool, body func(start,end int))` | Split into task grains; implicit group unless `nogroup`. |
+| `NewTaskScope() *TaskScope` | Independent root scope for use outside a region. |
+| `Taskgroup(body func(*TaskScope))` | Top-level task group. |
+| `(*TaskScope).Task`, `TaskIf`, `TaskWithDepend`, `TaskWithDependIf`, `Taskwait`, `Taskgroup`, `Taskloop` | Same operations directly on an explicit scope. |
+
+`Taskwait` prunes completed children from the scope, so a long
+`Task`+`Taskwait` loop does not grow memory.
+
+#### Dependencies
+
+```go
+var x int
+
+Taskgroup(func(ts *TaskScope) {
+    ts.TaskWithDepend([]Dep{Out(&x)}, func(*TaskScope) {
+        x = 42
+    })
+    ts.TaskWithDepend([]Dep{In(&x)}, func(*TaskScope) {
+        fmt.Println(x) // ordered after the writer
+    })
+})
+```
+
+- `In[T](*T)`, `Out[T](*T)`, `InOut[T](*T)` build dependency tokens.
+- `DepKind` values: `DepIn`, `DepOut`, `DepInOut`.
+- Dependencies are **sibling-scoped**: each `*TaskScope` owns its own table, so
+  parent/child tasks and independent taskgroups never serialize against each
+  other.
+- Duplicate addresses in one dependency list are deduplicated and their modes
+  merged (`In`+`Out` becomes `InOut`). A task can never depend on itself.
+- Readiness is event-driven: `pendingDeps` plus a successor list, with no
+  blocked goroutine per dependency edge.
+- Finished readers/writers are pruned eagerly, including on panic paths.
 
 ### Synchronization - `sync.go`
 
-| Function | Purpose |
+| API | Purpose |
 |---|---|
-| `Critical(name string, body func())` | Mutual exclusion around `body`. An empty `name` uses a global anonymous lock; a non-empty name uses a per-name lock so different names can run in parallel. |
-| `Single(body func())` | Executes `body` on exactly one goroutine of the team (elected by an atomic compare-and-swap - CAS: an atomic operation that updates a value only if it still equals an expected one - on the team token) while the others skip it, then synchronizes at the implicit barrier. Standalone it simply runs the body. |
-| `Master(threadID int, body func())` | Executes `body` only when called from the master goroutine (`threadID == 0`). No implicit barrier (non-master goroutines continue immediately). |
-| `Barrier()` | Synchronization point for the current team. All goroutines in the team must reach the call before any can proceed. No-op outside a parallel region. |
+| `Critical(name string, body func())` | Mutual exclusion. Empty name uses a private anonymous mutex; named locks live in a `sync.Map` so different names run in parallel. |
+| `Barrier()` | Top-level no-op. |
 
----
+### Atomics - `atomic.go`
 
-## Team semantics
+Every operation is safe on 32-bit and 64-bit platforms. `int`, `uint` and
+`uintptr` dispatch on the compile-time word size; they never blindly cast an
+`*int` to `*int64`.
 
-A parallel region is built around a *team context* (a struct that tracks the active workers so `Barrier()` can synchronize them). When a pool worker picks up a job carrying a team context, it registers itself in the team for the duration of the job's body and unregisters when the body returns. Registration uses the worker's runtime goroutine ID (parsed from the goroutine stack header) as the key. The runtime maintains a `map[goroutineID]*teamContext` protected by an `sync.RWMutex`.
-
-This lookup is what lets `Barrier()` know which team the caller belongs to. Calls to `Barrier()` from outside a `Parallel` region (i.e. from a goroutine without a registered team) become safe no-ops instead of panicking.
-
-`Barrier()` is **reusable**. Once every goroutine in the team has reached it and been released, it automatically resets so it can be used again. (It is built from a `sync.Cond` plus a round counter, instead of a one-shot `sync.WaitGroup`.) This is exactly what the OpenMP worksharing model needs: each `For`, `Sections`, and `Single` ends with its own implicit barrier, so one parallel region usually hits several in a row - something the old one-shot barrier could not do.
-
-The barrier also has a `waitThen` variant used to reset shared team state safely between constructs. The dynamic constructs (`Sections`, dynamic `For`) hand out work through a shared counter, and `Single` picks its runner through a shared flag; both must be cleared to zero before the next construct begins. `waitThen` lets the **last** goroutine to arrive run that reset while it still holds the barrier's lock - after every goroutine has finished the current construct, but before any has been woken to start the next one. That window is the only moment when no goroutine is touching the shared state, so the reset is race-free and visible to everyone.
-
----
-
-## Mapping from `//gompher` directives to runtime calls
-
-| Directive | Runtime function the transformer emits |
+| Types | Operations |
 |---|---|
-| `//gompher parallel` | `Parallel(func(threadID int) { ... })` |
-| `//gompher for` (static) | `For(threadID, func(i int) { ... }, n)` |
-| `//gompher for schedule(dynamic, c)` | `ForDynamic(func(i int) { ... }, n, c)` |
-| `//gompher parallel for` | `ParallelFor(func(i int) { ... }, n)` |
-| `//gompher parallel for schedule(dynamic, c)` | `ParallelForDynamic(func(i int) { ... }, n, c)` |
-| `//gompher sections` | `Sections([]func(){ ... })` |
-| `//gompher parallel sections` | `ParallelSections([]func(){ ... })` |
-| `//gompher critical` | `Critical("", func() { ... })` |
-| `//gompher critical(name)` | `Critical("name", func() { ... })` |
-| `//gompher single` | `Single(func() { ... })` |
-| `//gompher master` | `Master(threadID, func() { ... })` |
-| `//gompher barrier` | `Barrier()` |
-| `//gompher atomic update` | `AtomicAddInt(&x, delta)` |
-| `//gompher atomic write` | `AtomicStoreInt(&x, v)` |
-| `//gompher atomic read` | `v = AtomicLoadInt(&x)` |
-| `//gompher atomic` | `runtime.AtomicAddInt` / `AtomicStoreInt` / `AtomicLoadInt` (lock-free helpers over `int`, see `atomic.go`) |
+| `int`, `int32`, `int64` | `Add`, `Sub`, `Load`, `Store`, `And`, `Or`, `Xor`, `Mul`, `Div` |
+| `uint`, `uint32`, `uint64`, `uintptr` | `Add`, `Sub`, `Load`, `Store`, `And`, `Or`, `Xor`, `Mul`, `Div` |
+| `float32`, `float64` | `Add`, `Sub`, `Mul`, `Div`, `Load`, `Store` |
+
+Example: `runtime.AtomicAddInt(&counter, 1)`,
+`runtime.AtomicStoreInt(&flag, 1)`, `runtime.AtomicLoadInt(&flag)`.
+
+Floating-point operations use CAS loops over `math.Float32bits` /
+`math.Float64bits`.
 
 ---
 
-## Running Tests
+## Pool configuration
 
-The runtime ships with a full test suite covering work distribution, synchronization, edge cases, and concurrent safety.
-
-### Run all tests
-
-```bash
-go test ./pkg/runtime/...
+```go
+runtime.PoolSize()      // current target size
+runtime.SetPoolSize(n)  // resize; n < 1 is clamped to 1
 ```
 
-### Run with the race detector
+The default is `runtime.GOMAXPROCS(0)`. `SetPoolSize` is safe to call
+concurrently with `Parallel`; excess idle workers are signalled to exit without
+closing any channel.
+
+---
+
+## Tests and benchmarks
 
 ```bash
-go test -race ./pkg/runtime/...
+go test -race -count=2 -timeout=120s ./pkg/runtime/...
+go test -race -tags gompher_trace -count=1 -timeout=120s ./pkg/runtime/...
+go test -bench=. -benchmem -benchtime=100ms ./pkg/runtime/...
+go vet ./pkg/runtime/...
+go vet -tags gompher_trace ./pkg/runtime/...
 ```
 
-The race detector catches data races between goroutines. The stress tests (`TestForDynamic_StressNoRace`, `TestCritical_PreventRaceCondition`) are designed to exercise the race detector under load.
-
-### Generate a coverage profile
-
-```bash
-go test -coverprofile=runtime_cov.out ./pkg/runtime/...
-```
-
-### View per-function coverage
-
-```bash
-go tool cover -func=runtime_cov.out
-```
-
-### View line-by-line coverage as HTML
-
-```bash
-go tool cover -html=runtime_cov.out -o coverage.html
-```
-
-### Run a specific test
-
-```bash
-go test -v -run TestForDynamic_DistributesAcrossGoroutines ./pkg/runtime/
-```
-
-The `-run` flag accepts a regex, so `-run "TestBarrier_.*"` runs every barrier test, for example.
+The suite covers concurrent `Parallel` calls, `SetPoolSize` racing regions,
+worker settlement, panic recovery in every construct, all schedules including
+overflow cases, back-to-back `nowait` constructs, named critical-section
+independence, task recursion, bounded task workers, dependency DAGs and pruning,
+work-deque LIFO/FIFO ordering, dynamic growth, a 50,000-item single-owner /
+8-thief exact-once stress test, trace-region emission under
+`-tags gompher_trace`, and every typed atomic under concurrency.

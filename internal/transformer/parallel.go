@@ -7,40 +7,52 @@ import (
 	"github.com/gomphermp/gomphermp/internal/parser"
 )
 
-// transformParallel rewrites a //gompher parallel directive into a
-// runtime.Parallel(func(threadID int) { body }) call. The parallel closure
-// receives the per-goroutine thread identifier, so the body can branch on
-// threadID and so nested master directives compile.
-//
-// private/firstprivate clauses are applied by prepending the matching
-// declarations inside the closure (and a capture before the call for
-// firstprivate); shared is the default and needs nothing. Because the closure
-// runs once per goroutine, a private variable here is correctly one copy per
-// goroutine.
-func transformParallel(result *parser.ParseResult, d parser.ParallelDirective) error {
+// transformParallel rewrites //gompher parallel into a call that provisions a
+// team. Top-level regions call the package function; a nested region calls the
+// enclosing Thread's method (the runtime then serializes nested parallelism).
+func (c *fileContext) transformParallel(p *directivePlan) error {
+	d, ok := p.dir.(parser.ParallelDirective)
+	if !ok {
+		return fmt.Errorf("line %d: expected parallel directive", p.line)
+	}
 	body, ok := d.Node.(*ast.BlockStmt)
 	if !ok {
-		return fmt.Errorf("Parallel at line %d: expected *ast.BlockStmt, got %T", d.Line, d.Node)
+		return fmt.Errorf("line %d: parallel requires a block, got %T", p.line, d.Node)
 	}
 
-	closurePrefix, capturePrefix, err := dataClausePrefixes(result, d.Clauses, d.Pos)
+	data, err := c.gatherDataClauses(p)
 	if err != nil {
-		return fmt.Errorf("Parallel at line %d: %w", d.Line, err)
+		return fmt.Errorf("line %d: %w", p.line, err)
 	}
 
-	closure := buildClosureWithIntParam(wrapBodyWithPrefix(body, closurePrefix), threadIDParamName)
-	call := buildRuntimeCall("Parallel", closure)
+	stmts := data.regionDecls(true)
+	stmts = append(stmts, body.List...)
+	stmts = append(stmts, data.combines(c.mutexName(p.id))...)
+	closure := buildClosureWithParams(
+		&ast.BlockStmt{List: stmts},
+		ident(p.threadVar), buildThreadType(c.runtimeName),
+	)
 
-	var replaced bool
-	if len(capturePrefix) > 0 {
-		replaced = replaceBlockStmtWithPrefix(result.File, body, call, capturePrefix)
+	numThreads := ast.Expr(intLit(0))
+	if nt, ok := findNumThreads(d.Clauses); ok {
+		numThreads = conversion(ident("int"), nt.Expr)
+	}
+
+	var call ast.Expr
+	if ifClause, ok := findIf(d.Clauses); ok {
+		if p.enclosingThreadVar != "" {
+			call = methodCall(ident(p.enclosingThreadVar), "ParallelIf", ifClause.Expr, numThreads, closure)
+		} else {
+			call = buildRuntimeCallExpr(c.runtimeName, "ParallelIf", ifClause.Expr, numThreads, closure)
+		}
 	} else {
-		replaced = replaceBlockStmt(result.File, body, call)
+		if p.enclosingThreadVar != "" {
+			call = methodCall(ident(p.enclosingThreadVar), "Parallel", numThreads, closure)
+		} else {
+			call = buildRuntimeCallExpr(c.runtimeName, "Parallel", numThreads, closure)
+		}
 	}
-	if !replaced {
-		return fmt.Errorf("Parallel at line %d: body block not found in AST", d.Line)
-	}
-	removeDirectiveComment(result.File, d.Pos)
 
-	return nil
+	repl := append(data.captures(), exprStmt(call))
+	return c.replacePlanWithBlock(p, repl)
 }

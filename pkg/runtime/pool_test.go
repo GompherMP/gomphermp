@@ -1,279 +1,203 @@
 package runtime
 
 import (
-	"runtime"
+	goruntime "runtime"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 )
 
-// ---------------------------------------------------------------------------
-// Pool initialization and configuration
-// ---------------------------------------------------------------------------
+// withPool sets the pool size for the duration of a test and restores it after.
+func withPool(t *testing.T, n int) {
+	t.Helper()
+	old := PoolSize()
+	SetPoolSize(n)
+	t.Cleanup(func() { SetPoolSize(old) })
+}
 
-// TestPool_InitializedAtStartup verifies that the pool exists and is usable
-// before any explicit call. The eager init in pool.go guarantees this.
-func TestPool_InitializedAtStartup(t *testing.T) {
-	if PoolSize() <= 0 {
-		t.Errorf("expected pool size > 0 at package load, got %d", PoolSize())
+// runWithTimeout runs fn in its own goroutine and fails the test if it takes
+// longer than d. Any panic is returned to the caller for assertions.
+func runWithTimeout(t *testing.T, d time.Duration, name string, fn func()) any {
+	t.Helper()
+	result := make(chan any, 1)
+	go func() {
+		defer func() { result <- recover() }()
+		fn()
+	}()
+	select {
+	case r := <-result:
+		return r
+	case <-time.After(d):
+		t.Fatalf("%s: timed out (deadlock?)", name)
+		return nil
 	}
 }
 
-// TestPoolSize_DefaultsToGOMAXPROCS verifies the default size matches the
-// number of OS threads the Go scheduler is allowed to use simultaneously.
-func TestPoolSize_DefaultsToGOMAXPROCS(t *testing.T) {
-	original := PoolSize()
-	defer SetPoolSize(original)
+func TestPoolSize_DefaultAndClamp(t *testing.T) {
+	old := PoolSize()
+	defer SetPoolSize(old)
 
-	expected := runtime.GOMAXPROCS(0)
-	if expected <= 0 {
-		t.Skip("GOMAXPROCS returned non-positive value")
+	if PoolSize() < 1 {
+		t.Fatalf("default PoolSize() = %d, want >= 1", PoolSize())
 	}
-
-	// The default must equal GOMAXPROCS. We reset the pool to confirm
-	// (in case a previous test left it at a different size).
-	SetPoolSize(runtime.GOMAXPROCS(0))
-	if got := PoolSize(); got != expected {
-		t.Errorf("expected pool size = GOMAXPROCS (%d), got %d", expected, got)
-	}
-}
-
-// ---------------------------------------------------------------------------
-// PoolSize / CurrentTeamSize
-// ---------------------------------------------------------------------------
-
-// TestCurrentTeamSize_OutsideParallel verifies the function returns 1 when
-// invoked from a goroutine that does not belong to any team (the main
-// goroutine, in this case).
-func TestCurrentTeamSize_OutsideParallel(t *testing.T) {
-	if got := CurrentTeamSize(); got != 1 {
-		t.Errorf("expected CurrentTeamSize() == 1 outside Parallel, got %d", got)
-	}
-}
-
-// TestCurrentTeamSize_InsideTeam verifies the function returns the size of
-// the team registered for the executing worker. This test bypasses the
-// Parallel public API (which is migrated to the pool in a later commit) and
-// exercises the pool's team registration mechanism directly via submit().
-func TestCurrentTeamSize_InsideTeam(t *testing.T) {
-	team := &teamContext{
-		barrier: newCyclicBarrier(4),
-		size:    4,
-	}
-
-	var seen int64
-	var wg sync.WaitGroup
-	wg.Add(1)
-
-	getPool().submit(job{
-		body: func(int) {
-			atomic.StoreInt64(&seen, int64(CurrentTeamSize()))
-		},
-		threadID: 0,
-		team:     team,
-		done:     &wg,
-	})
-	wg.Wait()
-
-	if got := atomic.LoadInt64(&seen); got != 4 {
-		t.Errorf("expected CurrentTeamSize() == 4 inside team, got %d", got)
-	}
-}
-
-// ---------------------------------------------------------------------------
-// SetPoolSize
-// ---------------------------------------------------------------------------
-
-// TestSetPoolSize_Resizes verifies that the new size is reflected by
-// PoolSize() after a resize.
-func TestSetPoolSize_Resizes(t *testing.T) {
-	original := PoolSize()
-	defer SetPoolSize(original)
-
-	SetPoolSize(2)
-	if got := PoolSize(); got != 2 {
-		t.Errorf("expected pool size 2 after SetPoolSize(2), got %d", got)
-	}
-
-	SetPoolSize(8)
-	if got := PoolSize(); got != 8 {
-		t.Errorf("expected pool size 8 after SetPoolSize(8), got %d", got)
-	}
-}
-
-// TestSetPoolSize_NewSizeProcessesJobs verifies that the new pool created by
-// SetPoolSize is fully operational: it accepts jobs, dispatches them to its
-// workers and signals completion through the per-job WaitGroup.
-func TestSetPoolSize_NewSizeProcessesJobs(t *testing.T) {
-	original := PoolSize()
-	defer SetPoolSize(original)
-
-	SetPoolSize(3)
-
-	const jobsCount = 9
-	var counter int64
-	var wg sync.WaitGroup
-	wg.Add(jobsCount)
-
-	p := getPool()
-	for i := 0; i < jobsCount; i++ {
-		p.submit(job{
-			body:     func(int) { atomic.AddInt64(&counter, 1) },
-			threadID: 0,
-			team:     nil,
-			done:     &wg,
-		})
-	}
-	wg.Wait()
-
-	if counter != jobsCount {
-		t.Errorf("expected %d jobs executed by the new pool, got %d", jobsCount, counter)
-	}
-}
-
-// TestSetPoolSize_ClampsNonPositive verifies that requesting zero or negative
-// sizes is normalized to one rather than producing a broken pool.
-func TestSetPoolSize_ClampsNonPositive(t *testing.T) {
-	original := PoolSize()
-	defer SetPoolSize(original)
 
 	SetPoolSize(0)
 	if got := PoolSize(); got != 1 {
-		t.Errorf("expected pool size 1 after SetPoolSize(0), got %d", got)
+		t.Fatalf("after SetPoolSize(0): got %d, want 1", got)
 	}
-
-	SetPoolSize(-5)
+	SetPoolSize(-7)
 	if got := PoolSize(); got != 1 {
-		t.Errorf("expected pool size 1 after SetPoolSize(-5), got %d", got)
+		t.Fatalf("after SetPoolSize(-7): got %d, want 1", got)
+	}
+	SetPoolSize(runtimeGOMAXPROCS())
+	if got := PoolSize(); got != runtimeGOMAXPROCS() {
+		t.Fatalf("after SetPoolSize(GOMAXPROCS): got %d, want %d", got, runtimeGOMAXPROCS())
 	}
 }
 
-// TestSetPoolSize_OldWorkersExitCleanly verifies that resizing the pool does
-// not leak workers from the previous generation.
-func TestSetPoolSize_OldWorkersExitCleanly(t *testing.T) {
-	original := PoolSize()
-	defer SetPoolSize(original)
-
-	for i := 0; i < 5; i++ {
-		SetPoolSize(4)
-
-		var wg sync.WaitGroup
-		const jobsCount = 20
-		wg.Add(jobsCount)
-
-		p := getPool()
-		for j := 0; j < jobsCount; j++ {
-			p.submit(job{
-				body:     func(int) {},
-				threadID: 0,
-				team:     nil,
-				done:     &wg,
-			})
-		}
-
-		wg.Wait()
+func runtimeGOMAXPROCS() int {
+	n := goruntime.GOMAXPROCS(0)
+	if n < 1 {
+		return 1
 	}
+	return n
 }
 
-// ---------------------------------------------------------------------------
-// Worker persistence
-// ---------------------------------------------------------------------------
+func TestSetPoolSize_SettlesWorkers(t *testing.T) {
+	withPool(t, 8)
 
-// TestPool_WorkersReusedAcrossSubmissions: Core proof that the pool is
-// persistent. The same goroutine IDs must service jobs submitted in different
-// batches. If each Parallel-like region spawned fresh goroutines, the set of
-// IDs observed in the second batch would be disjoint from the first. We force
-// the workers to be simultaneously busy in each batch and then check 
-// that the two observed ID sets are identical.
-func TestPool_WorkersReusedAcrossSubmissions(t *testing.T) {
-	original := PoolSize()
-	defer SetPoolSize(original)
-	SetPoolSize(4)
+	// Warm the pool with a region that uses every non-caller thread.
+	Parallel(8, func(th *Thread) { th.Barrier() })
 
-	collectIDs := func() map[int64]bool {
-		p := getPool()
-		release := make(chan struct{})
-		var ids sync.Map
-		var ready sync.WaitGroup
-		ready.Add(p.size)
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) && defaultPool.alive.Load() < 7 {
+		time.Sleep(time.Millisecond)
+	}
+	if got := defaultPool.alive.Load(); got < 7 {
+		t.Fatalf("warmed pool has %d workers alive, want 7", got)
+	}
 
-		var wg sync.WaitGroup
-		wg.Add(p.size)
-		for i := 0; i < p.size; i++ {
-			p.submit(job{
-				body: func(int) {
-					ids.Store(getGoroutineID(), struct{}{})
-					ready.Done()
-					<-release
-				},
-				threadID: 0,
-				team:     nil,
-				done:     &wg,
-			})
+	SetPoolSize(1)
+
+	deadline = time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		defaultPool.mu.Lock()
+		idle := len(defaultPool.idle)
+		defaultPool.mu.Unlock()
+		if defaultPool.alive.Load() <= 1 && idle <= 1 {
+			return
 		}
-		ready.Wait()
-		close(release)
-		wg.Wait()
-
-		set := make(map[int64]bool)
-		ids.Range(func(k, _ any) bool {
-			set[k.(int64)] = true
-			return true
-		})
-		return set
+		time.Sleep(time.Millisecond)
 	}
-
-	first := collectIDs()
-	second := collectIDs()
-
-	if len(first) != PoolSize() || len(second) != PoolSize() {
-		t.Fatalf("expected %d distinct worker IDs per batch, got first=%d second=%d",
-			PoolSize(), len(first), len(second))
-	}
-
-	for id := range first {
-		if !second[id] {
-			t.Errorf("worker goroutine ID %d serviced first batch but not the second. Pool is not persistent", id)
-		}
-	}
+	defaultPool.mu.Lock()
+	idle := len(defaultPool.idle)
+	defaultPool.mu.Unlock()
+	t.Fatalf("after SetPoolSize(1): alive=%d idle=%d, want both <= 1",
+		defaultPool.alive.Load(), idle)
 }
 
-// TestPool_WorkersExecuteConcurrently verifies that a pool of size N actually
-// runs N jobs simultaneously rather than serializing them. All workers must
-// reach a synchronization point at the same time.
-func TestPool_WorkersExecuteConcurrently(t *testing.T) {
-	original := PoolSize()
-	defer SetPoolSize(original)
-	SetPoolSize(4)
-
-	p := getPool()
-	start := make(chan struct{})
-	arrived := make(chan struct{}, p.size)
+func TestParallel_ConcurrentRegionsNoDeadlock(t *testing.T) {
+	withPool(t, 2)
 
 	var wg sync.WaitGroup
-	wg.Add(p.size)
-	for i := 0; i < p.size; i++ {
-		p.submit(job{
-			body: func(int) {
-				arrived <- struct{}{}
-				<-start
-			},
-			threadID: 0,
-			team:     nil,
-			done:     &wg,
-		})
+	var calls atomic.Int64
+	for i := 0; i < 24; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			Parallel(4, func(th *Thread) {
+				calls.Add(1)
+				th.Barrier()
+			})
+		}()
 	}
 
-	timeout := time.After(2 * time.Second)
-	for i := 0; i < p.size; i++ {
-		select {
-		case <-arrived:
-		case <-timeout:
-			t.Fatalf("only %d of %d workers reached the sync point - jobs are being serialized", i, p.size)
+	done := make(chan struct{})
+	go func() { wg.Wait(); close(done) }()
+	select {
+	case <-done:
+	case <-time.After(10 * time.Second):
+		t.Fatal("concurrent Parallel calls deadlocked")
+	}
+	if got, want := calls.Load(), int64(24*4); got != want {
+		t.Fatalf("body ran %d times, want %d", got, want)
+	}
+}
+
+func TestSetPoolSize_ConcurrentWithParallel(t *testing.T) {
+	withPool(t, 2)
+
+	var wg sync.WaitGroup
+	stop := make(chan struct{})
+
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for j := 0; j < 25; j++ {
+				Parallel(4, func(th *Thread) {
+					th.Barrier()
+				})
+			}
+		}()
+	}
+
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		sizes := []int{1, 4, 8, 2, 3}
+		for i := 0; i < 200; i++ {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			SetPoolSize(sizes[i%len(sizes)])
 		}
-	}
+	}()
 
-	close(start)
+	done := make(chan struct{})
+	go func() { wg.Wait(); close(done) }()
+	select {
+	case <-done:
+		close(stop)
+	case <-time.After(20 * time.Second):
+		close(stop)
+		t.Fatal("SetPoolSize racing Parallel deadlocked")
+	}
+}
+
+func TestPoolSize_ConcurrentReadWrite(t *testing.T) {
+	withPool(t, 4)
+	var wg sync.WaitGroup
+	for i := 0; i < 16; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			for j := 0; j < 500; j++ {
+				if PoolSize() < 1 {
+					t.Errorf("PoolSize() returned non-positive value")
+					return
+				}
+				if j%50 == 0 {
+					SetPoolSize(1 + (i+j)%8)
+				}
+			}
+		}(i)
+	}
 	wg.Wait()
+}
+
+func TestParallel_OneThreadSpawnsNoWorker(t *testing.T) {
+	withPool(t, 4)
+	before := defaultPool.alive.Load()
+	Parallel(1, func(th *Thread) {
+		if th.ID() != 0 || th.NumThreads() != 1 {
+			t.Errorf("one-thread region got id=%d n=%d", th.ID(), th.NumThreads())
+		}
+	})
+	if got := defaultPool.alive.Load(); got != before {
+		t.Fatalf("Parallel(1) changed pool workers from %d to %d", before, got)
+	}
 }
