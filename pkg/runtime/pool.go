@@ -1,7 +1,10 @@
 package runtime
 
 import (
+	"os"
 	goruntime "runtime"
+	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 )
@@ -36,10 +39,24 @@ type pool struct {
 
 var defaultPool = newPool()
 
-// newPool creates an empty pool whose target size defaults to GOMAXPROCS.
+// defaultPoolSize resolves the initial worker target from GOMPHER_NUM_THREADS,
+// falling back to OMP_NUM_THREADS and finally runtime.GOMAXPROCS(0). Invalid or
+// non-positive environment values are ignored.
+func defaultPoolSize() int {
+	for _, key := range []string{"GOMPHER_NUM_THREADS", "OMP_NUM_THREADS"} {
+		if raw := strings.TrimSpace(os.Getenv(key)); raw != "" {
+			if n, err := strconv.Atoi(raw); err == nil && n > 0 {
+				return n
+			}
+		}
+	}
+	return normalizedPoolSize(goruntime.GOMAXPROCS(0))
+}
+
+// newPool creates an empty pool whose target size defaults to defaultPoolSize().
 func newPool() *pool {
 	p := &pool{}
-	p.target.Store(int64(normalizedPoolSize(goruntime.GOMAXPROCS(0))))
+	p.target.Store(int64(defaultPoolSize()))
 	return p
 }
 

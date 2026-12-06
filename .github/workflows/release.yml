@@ -41,7 +41,7 @@ jobs:
         run: |
           EXT=""
           [ "$GOOS" = "windows" ] && EXT=".exe"
-          go build -trimpath -ldflags="-s -w" -o gompher-${{ matrix.goos }}-${{ matrix.goarch }}${EXT} ./cmd/gompher/main.go
+          go build -trimpath -ldflags="-s -w" -o gompher-${{ matrix.goos }}-${{ matrix.goarch }}${EXT} ./cmd/gompher
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
